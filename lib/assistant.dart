@@ -1,0 +1,1313 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import 'core.dart';
+import 'extras.dart';
+import 'home.dart';
+import 'assistant_ai.dart';
+import 'main.dart';
+import 'tables.dart';
+
+// ---------- Arabic text helpers ----------
+String norm(String s) {
+  var t = s.toLowerCase();
+  t = t.replaceAll(RegExp(r'[\u064B-\u0652\u0640]'), '');
+  t = t.replaceAll(RegExp('[أإآ]'), 'ا').replaceAll('ة', 'ه').replaceAll('ى', 'ي').replaceAll('ؤ', 'و').replaceAll('ئ', 'ي');
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  for (var i = 0; i < 10; i++) {
+    t = t.replaceAll(ar[i], '$i');
+  }
+  t = t.replaceAll(RegExp(r'[،,.!؟?]'), ' ');
+  return t.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+const _nums = {
+  'واحد': 1, 'واحده': 1, 'اتنين': 2, 'اثنين': 2, 'اثنان': 2, 'تنين': 2, 'تلاته': 3, 'ثلاثه': 3, 'تلات': 3, 'اربعه': 4, 'اربع': 4, 'خمسه': 5, 'خمس': 5,
+  'سته': 6, 'ست': 6, 'سبعه': 7, 'سبع': 7, 'تمانيه': 8, 'ثمانيه': 8, 'تمن': 8, 'تسعه': 9, 'تسع': 9, 'عشره': 10, 'عشر': 10,
+};
+
+int? numberOf(String tok) => int.tryParse(tok) ?? _nums[tok];
+
+/// Levenshtein distance, used for tolerant item matching (قهوه / قهوة / قهو).
+int _lev(String a, String b) {
+  if (a == b) return 0;
+  if (a.isEmpty) return b.length;
+  if (b.isEmpty) return a.length;
+  var prev = List<int>.generate(b.length + 1, (i) => i);
+  for (var i = 0; i < a.length; i++) {
+    final cur = <int>[i + 1];
+    for (var j = 0; j < b.length; j++) {
+      final cost = a.codeUnitAt(i) == b.codeUnitAt(j) ? 0 : 1;
+      var v = prev[j + 1] + 1;
+      if (cur[j] + 1 < v) v = cur[j] + 1;
+      if (prev[j] + cost < v) v = prev[j] + cost;
+      cur.add(v);
+    }
+    prev = cur;
+  }
+  return prev.last;
+}
+
+bool _close(String a, String b) {
+  if (a == b) return true;
+  if (a.length < 4 || b.length < 4) return false;
+  return _lev(a, b) <= 1;
+}
+
+/// Creates a new table (next free number unless a name is given) and returns it.
+Future<Map<String, Object?>> createTable({String name = ''}) async {
+  final all = await Db.q('SELECT name FROM tables_config');
+  var maxN = 0;
+  for (final r in all) {
+    final n = int.tryParse('${r['name']}'.trim());
+    if (n != null && n > maxN) maxN = n;
+  }
+  final used = {for (final r in all) '${r['name']}'.trim()};
+  var next = maxN + 1;
+  while (used.contains('$next')) {
+    next++;
+  }
+  final nm = name.trim().isEmpty ? '$next' : name.trim();
+  final id = newId('tbl_');
+  await Db.insert('tables_config', {
+    'id': id,
+    'name': nm,
+    'type': 'regular',
+    'status': 'active',
+    'customer_name': '',
+    'sort_order': '${maxN + 1}',
+    'section': '',
+    'capacity': 4,
+    'is_active': 1,
+  });
+  return await Db.one('SELECT * FROM tables_config WHERE id=?', [id]) ?? {'id': id, 'name': nm, 'type': 'regular'};
+}
+
+/// True when the captured text can be a person/table name.
+/// A whole sentence must never land in a name field: "٢ شاي واسم التربيزه المعلم" is not a name.
+bool _looksLikeName(String s, List<String> itemNorms) {
+  final n = norm(s);
+  if (n.isEmpty || n.length > 24) return false;
+  if (RegExp(r'[0-9]').hasMatch(n)) return false;
+  final words = n.split(' ').where((w) => w.isNotEmpty).toList();
+  if (words.isEmpty || words.length > 4) return false;
+  const bad = {
+    'تربيز', 'تربيزه', 'طاوله', 'طاولة', 'فيها', 'جواها', 'عليها', 'حط', 'ضيف', 'واسم', 'اسم',
+    'علي', 'على', 'في', 'من', 'و', 'كمان', 'جديده', 'جديد', 'شاى', 'شاي', 'ميه', 'مياه'
+  };
+  for (final w in words) {
+    if (bad.contains(w)) return false;
+  }
+  for (final it in itemNorms) {
+    if (it.isNotEmpty && n.contains(it)) return false;
+  }
+  return true;
+}
+
+/// Finds the original spelling of a normalized phrase inside the raw sentence
+/// (so a customer name keeps its ة / أ instead of being stored normalized).
+String _fromRaw(String raw, String normName) {
+  final toks = raw.split(RegExp(r'\s+'));
+  for (var i = 0; i < toks.length; i++) {
+    var acc = '';
+    for (var j = i; j < toks.length; j++) {
+      acc = acc.isEmpty ? toks[j] : '$acc ${toks[j]}';
+      final na = norm(acc);
+      if (na == normName) return acc;
+      if (na.length > normName.length) break;
+    }
+  }
+  return normName;
+}
+
+class OrderLine {
+  final Map<String, Object?> item;
+  int qty;
+  OrderLine(this.item, this.qty);
+}
+
+class ParsedCommand {
+  String kind = 'unknown'; // order, open, open_new, query, salary, expense, customer, help
+  List<OrderLine> lines = [];
+  Map<String, Object?>? table;
+  String query = '';
+  String arg = '';
+  double amount = 0;
+  String customer = ''; // customer name spoken in the same sentence
+  String tableName = ''; // name of a NEW table spoken in the same sentence: "ترابيزة جديدة باسم المعلم"
+  bool addTable = false; // explicit request to CREATE one: "ضيف ترابيزة" / "ترابيزة زيادة"
+  bool askWhich = false; // a table was mentioned but not resolved: ask, never invent
+  bool newTable = false; // "على ترابيزة جديدة"
+  bool removeMode = false; // "شيل الشاي"
+}
+
+/// Local Arabic (Egyptian) command parser. No cloud AI: matches product and table names from the local DB.
+Future<ParsedCommand> parseCommand(String raw) async {
+  var text = norm(raw);
+  for (final al in await loadAliases()) {
+    final k = '${al['alias']}';
+    if (k.isEmpty) continue;
+    text = (' $text ').replaceAll(' $k ', ' ${norm('${al['target']}')} ').trim();
+  }
+  final cmd = ParsedCommand();
+  final tables = await Db.q("SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1");
+  final items = await Db.q('SELECT * FROM items');
+
+  final itemNorms = [for (final it in items) norm('${it['name']}')].where((e) => e.isNotEmpty).toList();
+
+  // --- table name spoken in the same sentence: "اسم التربيزة المعلم" / "واسم التربيزة المعلم"
+  // This must run BEFORE the customer patterns, otherwise "اسم التربيزة" is read as a customer.
+  // "ترابيزة جديدة باسم المعلم": the name belongs to the NEW table, not to a customer.
+  final tNewNameRe = RegExp(
+      r'(?:ترابيزه|تربيزه|طاوله|طاولة|طربيزه|ترابيزة)\s*(?:جديده|جديدة|جديد)\s*(?:و\s*)?(?:باسم|باسمها|اسمها|اسمه|سميها|سمي|اسم)\s+(.+)$');
+  final tnn = tNewNameRe.firstMatch(text);
+  if (tnn != null) {
+    var rest = tnn.group(1)!.trim();
+    const stops = [' و ', ' علي ', ' على ', ' فيها ', ' وحط '];
+    for (final st in stops) {
+      final i = rest.indexOf(st);
+      if (i > 0) rest = rest.substring(0, i);
+    }
+    rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
+    if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
+      cmd.tableName = _fromRaw(raw, rest);
+    }
+    // drop only the naming part, keep "ترابيزة جديدة" for the new-table detector
+    text = text.replaceFirst(tnn.group(1)!.trim(), ' ');
+    text = text.replaceAll(RegExp(r'(?:و\s*)?(?:باسم|باسمها|اسمها|اسمه|سميها|سمي|اسم)\s*'), ' ');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  final tNameRe = RegExp(r'(?:و\s*)?(?:اسم|باسم)\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طاولة|طربيزه|ترابيزة)\s+(.+)$');
+  final tnm = tNameRe.firstMatch(text);
+  if (tnm != null) {
+    var rest = tnm.group(1)!.trim();
+    const stops = [' و ', ' علي ', ' على ', ' فيها ', ' وحط ', ' واضيف '];
+    for (final st in stops) {
+      final i = rest.indexOf(st);
+      if (i > 0) rest = rest.substring(0, i);
+    }
+    rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
+    if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
+      cmd.tableName = _fromRaw(raw, rest);
+    }
+    // drop the whole clause from the text so its words never become items
+    final cut = tnm.group(1)!.trim();
+    text = text.replaceFirst(cut, ' ');
+    text = text.replaceAll(RegExp(r'(?:و\s*)?(?:اسم|باسم)\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طاولة|طربيزه|ترابيزة)\s*'), ' ');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  // --- customer name spoken in the same sentence: "خلي اسمها السنطة" / "العميل اسمه محمد" / "باسم السنطة"
+  final custRe = RegExp(r'(?:و\s*)?(?:خلي|خلى|خليها|حط|سمي|سجل|اعمل|غير)?\s*'
+      r'(?:اسمها|اسمه|اسم الطاوله|اسم الطاولة|اسم العميل|اسم الزبون|باسمها|باسمه|باسم|العميل|الزبون|علي اسم|على اسم)\s+(.+)');
+  final cm = custRe.firstMatch(text);
+  if (cm != null) {
+    var rest = cm.group(1)!.trim();
+    // cut the name at the next connector/verb so the rest of the sentence stays usable
+    const stops = [' و ', ' علي ', ' على ', ' في ', ' عشان ', ' وكمان ', ' كمان ', ' علي تربيزه ', ' علي طاوله '];
+    for (final s in stops) {
+      final i = rest.indexOf(s);
+      if (i > 0) rest = rest.substring(0, i);
+    }
+    rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
+    if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
+      cmd.customer = _fromRaw(raw, rest);
+      final nr = norm(rest);
+      final idx = text.indexOf(nr, cm.start);
+      if (idx >= 0) {
+        text = text.replaceRange(idx, idx + nr.length, ' ');
+      } else {
+        text = text.replaceRange(cm.start, cm.end, ' ');
+      }
+      text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    }
+  }
+
+  if (cmd.customer.isEmpty) {
+    // "عميل جواها السنطة" / "العميل اسمها ..." / "حط فيها ..."
+    final cm2 = RegExp(r'(?:عميل|العميل|زبون|الزبون)\s*(?:جواها|فيها|عليها|جوه|في|داخل)?\s+(.+)').firstMatch(text) ??
+        RegExp(r'(?:خلي|خلى|حط|سجل)\s+(?:ال)?(?:ترابيزه|تربيزه|طاوله|طربيزه)?\s*(?:فيها|جواها|عليها|في|داخل)\s+(.+)').firstMatch(text);
+    if (cm2 != null) {
+      var rest = cm2.group(1)!.trim();
+      const stops = [' و ', ' علي ', ' على ', ' في ', ' عشان '];
+      for (final s in stops) {
+        final i = rest.indexOf(s);
+        if (i > 0) rest = rest.substring(0, i);
+      }
+      rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
+      if (rest.isNotEmpty && rest != 'عميل' && rest != 'العميل' && _looksLikeName(rest, itemNorms)) {
+        cmd.customer = _fromRaw(raw, rest);
+        final nr = norm(rest);
+        final idx = text.indexOf(nr, cm2.start);
+        if (idx >= 0) text = text.replaceRange(idx, idx + nr.length, ' ');
+        text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      }
+    }
+  }
+
+  // --- "شيل الشاي" / "امسح القهوة"
+  if (RegExp(r'^(شيل|امسح|الغي|احذف|نشيل)').hasMatch(text)) cmd.removeMode = true;
+
+  // --- explicit create only: "ضيف ترابيزة" / "زود ترابيزة" / "ترابيزة زيادة"
+  final explicitAdd = RegExp(r'(?:ضيف|زود|اضف|أضف|اعمل)\s*(?:لي|لنا)?\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)').hasMatch(text) ||
+      RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(?:زياده|كمان|اضافيه|جديده اضافيه)').hasMatch(text);
+
+  // --- "على ترابيزة جديدة": his cafe has a fixed set of tables, so the word "جديدة"
+  // in an open/add-order sentence is noise. Only an explicit add creates a table.
+  if (RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)').hasMatch(text) ||
+      RegExp(r'(جديده|جديدة)\s*(ترابيزه|طاوله)').hasMatch(text)) {
+    cmd.newTable = explicitAdd;
+    cmd.addTable = explicitAdd;
+    if (!explicitAdd) cmd.askWhich = true;
+    text = text.replaceAll(RegExp(r'(علي|على|في)?\s*(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)'), ' ');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    // "ترابيزة جديدة باسم المعلم" / "سميها المعلم": on a NEW table this names the table itself
+    if (cmd.tableName.isEmpty) {
+      final nm2 = RegExp(r'^(?:و\s*)?(?:اسمها|اسمه|باسم|باسمها|باسمه|سميها|سمي)\s+(.+)$').firstMatch(text);
+      if (nm2 != null) {
+        var rest = nm2.group(1)!.trim();
+        const stops = [' و ', ' علي ', ' على ', ' فيها '];
+        for (final st in stops) {
+          final i = rest.indexOf(st);
+          if (i > 0) rest = rest.substring(0, i);
+        }
+        rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
+        if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
+          cmd.tableName = _fromRaw(raw, rest);
+          text = text.replaceFirst(nm2.group(1)!.trim(), ' ');
+          text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+        }
+      }
+    }
+  }
+
+  if (explicitAdd && !cmd.newTable) {
+    cmd.newTable = true;
+    cmd.addTable = true;
+    text = text.replaceAll(RegExp(r'(?:ضيف|زود|اضف|أضف|اعمل)\s*(?:لي|لنا)?\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*'), ' ');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  // table detection
+  Map<String, Object?>? table;
+  if (!cmd.newTable) {
+    // whole-name match only: "ترابيزه 2" must never match inside "ترابيزه 20"
+    var best = 0;
+    for (final tb in tables) {
+      final n = norm('${tb['name']}');
+      if (n.isEmpty || n.length <= best) continue;
+      final re = RegExp('(^| )${RegExp.escape(n)}( |\$)');
+      if (re.hasMatch(' $text ')) {
+        table = tb;
+        best = n.length;
+      }
+    }
+  }
+  if (table == null) {
+    final m = RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|table)\s*(?:رقم\s*)?(\S+)').firstMatch(text);
+    if (m != null) {
+      final num_ = numberOf(m.group(1)!);
+      if (num_ != null) {
+        for (final tb in tables) {
+          final n = norm('${tb['name']}');
+          if (RegExp('(^| )$num_\$').hasMatch(n) && !n.contains('بلاي') && !n.contains('بلي')) table = tb;
+        }
+        table ??= tables.cast<Map<String, Object?>?>().firstWhere((tb) => '${tb!['id']}' == 'table$num_', orElse: () => null);
+      }
+    }
+  }
+  cmd.table = table;
+  if (table == null && RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة|طاوله)').hasMatch(text) && !cmd.newTable) {
+    cmd.askWhich = true;
+  }
+  // queries
+  final yesterday = RegExp(r'(امبارح|امس|الامس)').hasMatch(text);
+  if (RegExp(r'(مصاريف|مصروف|المصاريف)').hasMatch(text) && !RegExp(r'(ضيف|سجل|احسب|اعمل)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = yesterday ? 'expenses_y' : 'expenses';
+    return cmd;
+  }
+  if (RegExp(r'(رواتب|راتب|مرتب|مرتبات)').hasMatch(text) && !RegExp(r'(اصرف|ادفع|صرف|دفع)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = 'salary';
+    return cmd;
+  }
+  if (RegExp(r'(اكتر|الاكثر|افضل)\s+(ال)?(اصناف|حاجات|منتجات)?\s*(مبيع|بيبيع)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = 'top';
+    return cmd;
+  }
+  if (RegExp(r'(ملخص|تقرير|احصائيات|ارقام)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = yesterday ? 'summary_y' : 'summary';
+    return cmd;
+  }
+  if (RegExp(r'(مبيعات|بعنا|ايراد|الايراد)').hasMatch(text) && !RegExp(r'(هات|عايز|ضيف)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = yesterday ? 'sales_y' : 'sales';
+    return cmd;
+  }
+  if (RegExp(r'(كاش الدرج|الدرج|فلوس الدرج)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = 'drawer';
+    return cmd;
+  }
+  if (RegExp(r'(نواقص|ناقص|مخزون|خلص)').hasMatch(text) && !RegExp(r'(هات|عايز)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = 'low';
+    return cmd;
+  }
+  if (RegExp(r'(المفتوحه|مفتوحه|الطاولات الشغاله)').hasMatch(text)) {
+    cmd.kind = 'query';
+    cmd.query = 'open';
+    return cmd;
+  }
+  if (RegExp(r'^(افتح|روح|وريني|اعرض)').hasMatch(text) && table != null) {
+    cmd.kind = 'open';
+    return cmd;
+  }
+  // pay salary: "اصرف راتب أحمد" / "ادفع مرتب أحمد"
+  final sal = RegExp(r'(?:اصرف|ادفع|صرف|دفع)\s+(?:راتب|مرتب|رواتب|مرتبات)\s+(.+)').firstMatch(raw);
+  if (sal != null) {
+    cmd.kind = 'salary';
+    cmd.arg = sal.group(1)!.trim();
+    return cmd;
+  }
+  // add expense: "سجل مصروف بندورة 200" / "مصروف 150 كهربا"
+  final exp = RegExp(r'(?:سجل|ضيف|اعمل|احسب)?\s*مصروف\s+(.+?)\s+(\d+(?:\.\d+)?)\s*(?:جنيه)?$').firstMatch(norm(raw));
+  final exp2 = RegExp(r'(?:سجل|ضيف|اعمل)?\s*مصروف\s+(\d+(?:\.\d+)?)\s+(?:جنيه\s+)?(.+)$').firstMatch(norm(raw));
+  if (exp != null) {
+    cmd.kind = 'expense';
+    cmd.arg = exp.group(1)!.trim();
+    cmd.amount = double.tryParse(exp.group(2)!) ?? 0;
+    return cmd;
+  }
+  if (exp2 != null) {
+    cmd.kind = 'expense';
+    cmd.amount = double.tryParse(exp2.group(1)!) ?? 0;
+    cmd.arg = exp2.group(2)!.trim();
+    return cmd;
+  }
+  // customer on a table: "عميل ترابيزة 3 اسمه محمد"
+  final cus = RegExp(r'(?:عميل|customer)\s*(?:علي|على)?\s*(?:ترابيزه|ترابيزة|طاوله|طاولة|طربيزه)?\s*(\d+)?\s*(?:اسمه|باسم|باسمه)\s+(.+)').firstMatch(norm(raw));
+  if (cus != null) {
+    cmd.kind = 'customer';
+    cmd.arg = cus.group(2)!.trim();
+    return cmd;
+  }
+  // items
+  final sorted = [...items]..sort((a, b) => '${b['name']}'.length.compareTo('${a['name']}'.length));
+  var work = ' $text ';
+  if (table != null) {
+    work = work.replaceAll(norm('${table['name']}'), ' ');
+    work = work.replaceAll(RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة)\s*(رقم\s*)?\S+'), ' ');
+  }
+  final toks0 = work.trim().split(' ');
+  void mark(int from, int len) {
+    for (var k = from; k < from + len && k < toks0.length; k++) {
+      toks0[k] = '\u0000';
+    }
+  }
+
+  for (final it in sorted) {
+    final n = norm('${it['name']}');
+    if (n.isEmpty) continue;
+    final nt = n.split(' ');
+    // dual form: قهوه -> قهوتين
+    final dual = n.endsWith('ه') && !n.contains(' ') ? '${n.substring(0, n.length - 1)}تين' : null;
+    for (var s = 0; s < toks0.length; s++) {
+      var matched = 0;
+      var qty = 1;
+      if (dual != null && toks0[s] == dual) {
+        matched = 1;
+        qty = 2;
+      } else if (s + nt.length <= toks0.length) {
+        var ok = true;
+        for (var k = 0; k < nt.length; k++) {
+          final tk = toks0[s + k];
+          final base = tk.startsWith('و') && tk.length > 2 ? tk.substring(1) : tk;
+          if (tk != nt[k] && base != nt[k] && tk != 'ال${nt[k]}' && !_close(tk, nt[k]) && !_close(base, nt[k])) ok = false;
+        }
+        if (ok) matched = nt.length;
+      }
+      if (matched == 0) continue;
+      // quantity before (1-2 tokens) or after
+      int? q;
+      var qs = -1;
+      for (var back = 1; back <= 2 && s - back >= 0; back++) {
+        final cand = norm(toks0[s - back]);
+        final v = numberOf(cand.startsWith('و') && cand.length > 2 && numberOf(cand.substring(1)) != null ? cand.substring(1) : cand);
+        if (v != null) {
+          q = v;
+          qs = s - back;
+          break;
+        }
+        if (cand == '\u0000' || cand.isEmpty) break;
+      }
+      if (q == null && s + matched < toks0.length) {
+        final v = numberOf(toks0[s + matched]);
+        if (v != null && v < 50) {
+          q = v;
+          qs = s + matched;
+        }
+      }
+      if (q != null) qty = q;
+      final ex = cmd.lines.where((l) => l.item['name'] == it['name']);
+      if (ex.isNotEmpty) {
+        ex.first.qty += qty;
+      } else {
+        cmd.lines.add(OrderLine(it, qty));
+      }
+      mark(s, matched);
+      if (qs >= 0) toks0[qs] = '\u0000';
+    }
+  }
+  if (cmd.removeMode && cmd.lines.isNotEmpty) {
+    cmd.kind = 'remove';
+  } else if (cmd.lines.isNotEmpty) {
+    cmd.kind = 'order';
+  } else if (cmd.newTable) {
+    cmd.kind = 'open_new';
+  } else if (cmd.customer.isNotEmpty) {
+    cmd.kind = 'customer';
+    cmd.arg = cmd.customer;
+    cmd.table = table;
+  } else if (cmd.askWhich) {
+    cmd.kind = 'order'; // empty lines: the "which table?" question runs first
+  } else if (table != null) {
+    cmd.kind = 'open';
+  }
+  return cmd;
+}
+
+// ---------- Floating bubble ----------
+class AssistantBubble extends StatefulWidget {
+  const AssistantBubble({super.key});
+  @override
+  State<AssistantBubble> createState() => _AssistantBubbleState();
+}
+
+class _AssistantBubbleState extends State<AssistantBubble> with SingleTickerProviderStateMixin {
+  late final AnimationController pulse = AnimationController(vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
+  double top = 0.55;
+
+  @override
+  void dispose() {
+    pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final h = MediaQuery.of(c).size.height;
+    return Positioned(
+      right: 8,
+      top: (h * top).clamp(80, h - 200),
+      child: GestureDetector(
+        onVerticalDragUpdate: (d) => setState(() => top = (top + d.delta.dy / h).clamp(0.12, 0.8)),
+        onTap: () => showModalBottomSheet(
+            context: c,
+            isScrollControlled: true,
+            backgroundColor: Colors.transparent,
+            builder: (_) => const AssistantSheet()),
+        child: AnimatedBuilder(
+          animation: pulse,
+          builder: (c, _) => Container(
+            width: 54,
+            height: 54,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFFF2D675), Color(0xFFB8892B)]),
+              boxShadow: [BoxShadow(color: gold.withOpacity(.25 + .3 * pulse.value), blurRadius: 10 + 12 * pulse.value, spreadRadius: 1 + 3 * pulse.value)],
+            ),
+            child: const Icon(Icons.coffee_rounded, color: Color(0xFF241912), size: 28),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Msg {
+  final String text;
+  final bool mine;
+  final List<(String, VoidCallback)> actions;
+  _Msg(this.text, this.mine, [this.actions = const []]);
+}
+
+class AssistantSheet extends StatefulWidget {
+  const AssistantSheet({super.key});
+  @override
+  State<AssistantSheet> createState() => _AssistantSheetState();
+}
+
+class _AssistantSheetState extends State<AssistantSheet> {
+  final msgs = <_Msg>[];
+  final input = TextEditingController();
+  final scroll = ScrollController();
+  final speech = SpeechToText();
+  bool listening = false, speechOk = false, voiceReply = true;
+  Future<bool>? _speechInit;
+  Timer? recTimer;
+  int recSec = 0;
+  int learnPct = 0, learnPhrases = 0, learnLocal = 0, learnTotal = 0;
+  ParsedCommand? pending;
+
+  @override
+  void initState() {
+    super.initState();
+    _initVoice();
+    loadProgress();
+    say('أيوه يا معلمي اؤمرني عاوز إيه', keys: ['greet']);
+    openingAlert();
+  }
+
+  /// On opening: items that are low/finished AND had movement today.
+  Future<void> openingAlert() async {
+    try {
+      final bd = bizDate();
+      final low = await lowStock();
+      if (low.isEmpty) return;
+      final moved = await Db.q('SELECT DISTINCT item_name FROM sales WHERE business_date=?', [bd]);
+      final names = moved.map((e) => '${e['item_name']}').toSet();
+      final hot = low.where((l) => names.contains('${l['name']}')).toList();
+      final show = (hot.isEmpty ? low : hot).take(5).toList();
+      if (show.isEmpty) return;
+      final txt = show.map((e) => '${e['name']} (${num0(e['stock'])})').join('، ');
+      add(_Msg(hot.isEmpty ? 'عندك نواقص: $txt' : 'قبل ما نبدأ: $txt قربوا يخلصوا وكان فيهم حركة النهارده.', false, const []));
+    } catch (_) {}
+  }
+
+
+  @override
+  void dispose() {
+    recTimer?.cancel();
+    try {
+      speech.stop().catchError((_) {});
+      Voice.stop();
+    } catch (_) {}
+    super.dispose();
+  }
+
+  void add(_Msg m) {
+    setState(() => msgs.add(m));
+    Future.delayed(const Duration(milliseconds: 80), () {
+      if (scroll.hasClients) scroll.animateTo(scroll.position.maxScrollExtent, duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+    });
+  }
+
+  /// Shows the reply and speaks it: recorded Egyptian clips ([keys]) + phone TTS for dynamic [tail].
+  void say(String t, {List<(String, VoidCallback)> actions = const [], List<String> keys = const [], String tail = '', List<String> after = const []}) {
+    add(_Msg(t, false, actions));
+    if (voiceReply) Voice.say(t, keys: keys, tail: tail, after: after);
+  }
+
+  Future<void> loadProgress() async {
+    try {
+      final st = await learningStats();
+      if (!mounted) return;
+      setState(() {
+        learnPct = st['pct'] ?? 0;
+        learnPhrases = st['phrases'] ?? 0;
+        learnLocal = st['local'] ?? 0;
+        learnTotal = st['total'] ?? 0;
+      });
+    } catch (_) {}
+  }
+
+  /// Initializes the phone recogniser once; returns whether it is usable.
+  Future<bool> _ensureSpeech() {
+    return _speechInit ??= () async {
+      try {
+        final ok = await speech.initialize(
+          onError: (e) {
+            if (mounted) setState(() => listening = false);
+          },
+          onStatus: (s) {
+            if (s == 'done' || s == 'notListening') {
+              if (mounted) setState(() => listening = false);
+            }
+          },
+        );
+        speechOk = ok;
+        return ok;
+      } catch (_) {
+        speechOk = false;
+        return false;
+      }
+    }();
+  }
+
+  Future<void> _initVoice() async {
+    await _ensureSpeech();
+    if (mounted) setState(() {});
+  }
+
+  /// Arabic if the phone has it, otherwise the phone default.
+  Future<String> _bestLocale() async {
+    try {
+      final ls = await speech.locales();
+      for (final l in ls) {
+        if (l.localeId.replaceAll('-', '_').toLowerCase() == 'ar_eg') return l.localeId;
+      }
+      for (final l in ls) {
+        if (l.localeId.toLowerCase().startsWith('ar')) return l.localeId;
+      }
+    } catch (_) {}
+    return 'ar_EG';
+  }
+
+  void _endRec() {
+    recTimer?.cancel();
+    recTimer = null;
+    if (mounted) {
+      setState(() {
+        listening = false;
+        recSec = 0;
+      });
+    }
+  }
+
+  Future<void> listen() async {
+    if (listening) {
+      try {
+        await speech.stop();
+      } catch (_) {}
+      if (mounted) setState(() => listening = false);
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        listening = true;
+        recSec = 0;
+      });
+    }
+    recTimer?.cancel();
+    recTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && listening) setState(() => recSec++);
+    });
+    final ok = await _ensureSpeech();
+    if (!ok) {
+      _endRec();
+      say('مش لاقي محرك تعرف على الصوت في الموبايل. نزّل Speech Recognition من جوجل بلاي، أو اسمح للميكروفون من إعدادات التطبيق، أو اكتب طلبك.',
+          keys: ['mic_off']);
+      return;
+    }
+    try {
+      await Voice.stop();
+    } catch (_) {}
+    var got = '';
+    try {
+      await speech.listen(
+        localeId: await _bestLocale(),
+        listenFor: const Duration(seconds: 25),
+        pauseFor: const Duration(seconds: 3),
+        onResult: (r) {
+          got = r.recognizedWords;
+          if (mounted) setState(() => input.text = got);
+          if (r.finalResult && got.trim().isNotEmpty) {
+            _endRec();
+            say('سمعت: "$got"\nعدّل لو محتاج واضغط إرسال.', keys: ['ok']);
+          }
+        },
+      );
+    } catch (e) {
+      _endRec();
+      say('تعذر تشغيل الميكروفون ($e). اسمح للميكروفون من إعدادات التطبيق أو اكتب طلبك.', keys: ['mic_off']);
+      return;
+    }
+    // if nothing arrives at all, speak up instead of staying silent
+    Future.delayed(const Duration(seconds: 12), () {
+      if (mounted && listening && got.trim().isEmpty) {
+        _endRec();
+        say('مسمعتش حاجة. اتأكد إن النت شغال والميكروفون مش مشغول بتطبيق تاني.', keys: ['mic_off']);
+      }
+    });
+  }
+
+  Future<void> send() async {
+    final t = input.text.trim();
+    if (t.isEmpty) return;
+    input.clear();
+    add(_Msg(t, true));
+    await handle(t);
+  }
+
+  String? lastTableId; // remembers the last table we touched, so "ضيف عليها" works
+
+  Future<Map<String, Object?>?> _tableById(String? id) async =>
+      id == null ? null : await Db.one('SELECT * FROM tables_config WHERE id=?', [id]);
+
+  Future<void> handle(String t) async {
+    final n = norm(t);
+    // follow-up: pending order waiting for a table
+    if (pending != null && pending!.table == null && pending!.kind == 'order') {
+      final c2 = await parseCommand(t);
+      if (c2.newTable) {
+        pending!.newTable = true;
+        if (c2.customer.isNotEmpty) pending!.customer = c2.customer;
+        return confirmOrder(pending!);
+      }
+      if (c2.table != null) {
+        pending!.table = c2.table;
+        if (c2.customer.isNotEmpty) pending!.customer = c2.customer;
+        return confirmOrder(pending!);
+      }
+      // a bare number answers "على أنهي طاولة؟"
+      final only = int.tryParse(n);
+      if (only != null) {
+        final tb = await Db.one('SELECT * FROM tables_config WHERE name=?', ['$only']);
+        if (tb != null) {
+          pending!.table = tb;
+          return confirmOrder(pending!);
+        }
+      }
+      if (c2.customer.isNotEmpty) {
+        pending!.customer = c2.customer;
+        return confirmOrder(pending!);
+      }
+    }
+    if (RegExp(r'^(لا|الغي|الغاء|كنسل|سيبك)').hasMatch(n)) {
+      pending = null;
+      return say('تمام، لغيت.', keys: ['cancelled']);
+    }
+    // teach: "X يعني Y"
+    final teach = RegExp(r'(.+?)\s+(?:يعني|معناها|يعنى)\s+(.+)').firstMatch(t);
+    if (teach != null) return teachAlias(teach.group(1)!.trim(), teach.group(2)!.trim());
+
+    var cmd = await parseCommand(t);
+    var via = cmd.kind == 'unknown' ? 'none' : 'local';
+    // AI-first when he turned it on: the local rules only keep the sentences they fully resolved
+    // (a real table + real items). Everything else goes learned-store -> AI -> local fallback.
+    final localConfident = (cmd.kind == 'order' || cmd.kind == 'open' || cmd.kind == 'remove') &&
+        cmd.table != null &&
+        !cmd.askWhich &&
+        !cmd.newTable;
+    if (!localConfident) {
+      // 1) something the AI taught us before: local, free, no token
+      final learned = await learnedCommand(t);
+      if (learned != null) {
+        cmd = learned;
+        via = 'learned';
+      } else {
+        final cfg = await AiConfig.load();
+        if (cfg.ready) {
+          // 2) outside the app's business? refuse locally, never spend a token
+          final items = [for (final i in await Db.q('SELECT name FROM items')) '${i['name']}'];
+          final tables = [for (final x in await Db.q('SELECT name FROM tables_config WHERE COALESCE(is_active,1)=1')) '${x['name']}'];
+          if (!inScope(t, items, tables)) {
+            return say('ده خارج اختصاصي يا معلم. أنا مساعد الكاشير بس: الطاولات والطلبات والمنيو والمخزون والمبيعات.', keys: ['out_of_scope']);
+          }
+          // 3) ask the AI, and remember the answer so the next time is local
+          final ai = await aiCommand(t);
+          if (ai != null) {
+            cmd = ai;
+            via = 'ai';
+          }
+        }
+      }
+    }
+    try {
+      await recordStat(norm(t), via);
+    } catch (_) {}
+
+    // "ضيف عليها كمان ..." continues on the last table we used
+    if (!cmd.newTable && cmd.table == null && lastTableId != null && (cmd.kind == 'order' || cmd.kind == 'unknown') && RegExp(r'(عليها|عليه|نفسها|كمان|كمل|ضيف علي)').hasMatch(n)) {
+      cmd.table = await _tableById(lastTableId);
+    }
+    switch (cmd.kind) {
+      case 'order':
+        pending = cmd;
+        if (cmd.newTable) return confirmOrder(cmd);
+        if (cmd.table == null) return askTable(cmd);
+        return confirmOrder(cmd);
+      case 'open_new':
+        pending = cmd;
+        return confirmOrder(cmd);
+      case 'remove':
+        return removeLines(cmd);
+      case 'open':
+        final tb = cmd.table!;
+        say('فتحت ${tb['name']}', keys: ['opened'], tail: '${tb['name']}');
+        if (!mounted) return;
+        Navigator.pop(context);
+        navKey.currentState?.push(MaterialPageRoute(builder: (_) => TableDetail(tableId: '${tb['id']}', name: '${tb['name']}', isRental: tb['type'] == 'rental')));
+        return;
+      case 'query':
+        return answerQuery(cmd.query);
+      case 'salary':
+        return paySalaryByName(cmd.arg);
+      case 'expense':
+        return addExpenseByVoice(cmd.arg, cmd.amount);
+      case 'customer':
+        if (cmd.table != null) return setCustomerByVoice(cmd.table, cmd.arg);
+        return askTable(cmd);
+      default:
+        return notUnderstood(t);
+    }
+  }
+
+  /// Not understood: ask which item he means, and remember the answer as an alias.
+  Future<void> notUnderstood(String raw) async {
+    final text = norm(raw);
+    final items = await Db.q('SELECT * FROM items');
+    final toks = text.split(' ').where((w) => w.length > 2 && numberOf(w) == null).toList();
+    final scored = <(Map<String, Object?>, int)>[];
+    for (final it in items) {
+      final nm = norm('${it['name']}');
+      var sc = 0;
+      for (final tk in toks) {
+        if (nm.contains(tk) || tk.contains(nm)) {
+          sc += 3;
+        } else {
+          var common = 0;
+          for (final ch in tk.split('')) {
+            if (nm.contains(ch)) common++;
+          }
+          if (common >= 2) sc += 1;
+        }
+      }
+      if (sc > 0) scored.add((it, sc));
+    }
+    scored.sort((a, b) => b.$2.compareTo(a.$2));
+    final top = scored.take(4).toList();
+    if (top.isEmpty) {
+      return say('مفهمتش قصدك. جرب تقول: "واحد قهوة واتنين شاي على ترابيزة جديدة وخلي اسمها السنطة" أو "ضيف 2 قهوة على ترابيزة 3" أو "مبيعات النهارده".', keys: ['not_understood']);
+    }
+    final word = toks.isEmpty ? raw : toks.first;
+    say('مفهمتش "$word". تقصد أنهي صنف؟',
+        keys: ['not_understood'],
+        actions: [
+          for (final e in top)
+            (
+              '${e.$1['name']}',
+              () async {
+                await learnAlias(word, 'item', '${e.$1['name']}');
+                say('تمام، حفظت إن "$word" يعني ${e.$1['name']}. قول طلبك تاني.', keys: ['ok']);
+              }
+            ),
+        ]);
+  }
+
+  Future<void> teachAlias(String word, String target) async {
+    final items = await Db.q('SELECT * FROM items');
+    final tables = await Db.q('SELECT * FROM tables_config');
+    final tn = norm(target);
+    final it = items.where((i) => norm('${i['name']}') == tn || norm('${i['name']}').contains(tn)).toList();
+    final tb = tables.where((i) => norm('${i['name']}') == tn || norm('${i['name']}').contains(tn)).toList();
+    if (it.isEmpty && tb.isEmpty) return say('مش لاقي "$target" في الأصناف ولا الطاولات.', keys: ['not_understood']);
+    final kind = it.isNotEmpty ? 'item' : 'table';
+    final name = it.isNotEmpty ? '${it.first['name']}' : '${tb.first['name']}';
+    await learnAlias(norm(word), kind, name);
+    say('تمام، من دلوقتي "$word" يعني $name.', keys: ['ok']);
+  }
+
+  /// Optional AI mode: turns free speech into a command. Returns null when AI is off or fails.
+  /// Builds a command from an AI answer (also used for learned sentences, without calling the AI).
+  Future<ParsedCommand?> _fromPayload(Map<String, dynamic> res) async {
+    final cmd = ParsedCommand();
+    final items = await Db.q('SELECT * FROM items');
+    final tables = await Db.q('SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1');
+    final cust = '${res['customer'] ?? ''}'.trim();
+    if (cust.isNotEmpty && cust != 'null') cmd.customer = cust;
+    if (res['new_table'] == true) cmd.newTable = true;
+    final tnmAi = '${res['table_name'] ?? ''}'.trim();
+    if (tnmAi.isNotEmpty && tnmAi != 'null') cmd.tableName = tnmAi;
+    final tname = norm('${res['table'] ?? ''}');
+    if (!cmd.newTable && tname.isNotEmpty && tname != 'null') {
+      final hit = tables.where((x) => norm('${x['name']}') == tname).toList();
+      if (hit.isNotEmpty) cmd.table = hit.first;
+    }
+    final intent = '${res['intent'] ?? ''}';
+    if (intent == 'order') {
+      for (final l in (res['lines'] as List? ?? [])) {
+        final nm = norm('${(l as Map)['item'] ?? ''}');
+        final hit = items.where((x) => norm('${x['name']}') == nm).toList();
+        if (hit.isEmpty) continue;
+        cmd.lines.add(OrderLine(hit.first, int.tryParse('${l['qty'] ?? 1}') ?? 1));
+      }
+      if (cmd.lines.isEmpty) return null;
+      cmd.kind = 'order';
+      return cmd;
+    }
+    if (intent == 'open_new') {
+      cmd.kind = 'open_new';
+      return cmd;
+    }
+    if (intent == 'open' && cmd.table != null) {
+      cmd.kind = 'open';
+      return cmd;
+    }
+    if (intent == 'customer' && cmd.customer.isNotEmpty) {
+      cmd.kind = 'customer';
+      cmd.arg = cmd.customer;
+      if (cmd.table == null && !cmd.newTable) cmd.newTable = true;
+      return cmd;
+    }
+    final q = '${res['query'] ?? ''}';
+    if (intent == 'query' && q.isNotEmpty && q != 'null') {
+      cmd.kind = 'query';
+      cmd.query = q;
+      return cmd;
+    }
+    return null;
+  }
+
+  /// A sentence the AI already taught us: answered from the local store, no AI call.
+  Future<ParsedCommand?> learnedCommand(String text) async {
+    final payload = await recallPhrase(norm(text));
+    if (payload == null) return null;
+    return _fromPayload(payload);
+  }
+
+  Future<ParsedCommand?> aiCommand(String text) async {
+    final cfg = await AiConfig.load();
+    if (!cfg.ready) return null;
+    final items = await Db.q('SELECT name FROM items');
+    final tables = await Db.q('SELECT name FROM tables_config WHERE COALESCE(is_active,1)=1');
+    final res = await aiInterpret(text, [for (final i in items) '${i['name']}'], [for (final t in tables) '${t['name']}']);
+    if (res == null) return null;
+    final cmd = await _fromPayload(res);
+    // AI is a teacher: whatever it understood is stored and reused next time for free.
+    if (cmd != null) await rememberPhrase(norm(text), res);
+    return cmd;
+  }
+
+  /// Never invent a table: ask one short question with buttons.
+  Future<void> askTable(ParsedCommand cmd) async {
+    final open = await Db.q('SELECT DISTINCT o.table_id id, (SELECT name FROM tables_config x WHERE x.id=o.table_id) name FROM orders o ORDER BY name LIMIT 4');
+    final what = cmd.lines.isNotEmpty
+        ? 'فهمت ${cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ')}. على أنهي طاولة؟'
+        : (cmd.customer.isNotEmpty ? 'أحط ${cmd.customer} على أنهي طاولة؟' : 'على أنهي طاولة؟');
+    final acts = <(String, VoidCallback)>[
+      for (final t in open)
+        (
+          'ترابيزة ${t['name']}',
+          () async {
+            final tb = await Db.one('SELECT * FROM tables_config WHERE id=?', [t['id']]);
+            if (tb == null) return;
+            if (cmd.kind == 'customer') return setCustomerByVoice(tb, cmd.customer);
+            cmd.table = tb;
+            cmd.newTable = false;
+            return confirmOrder(cmd);
+          }
+        ),
+      if (cmd.lines.isNotEmpty || cmd.kind == 'open_new')
+        (
+          'ترابيزة جديدة',
+          () async {
+            cmd.newTable = true;
+            cmd.table = null;
+            await confirmOrder(cmd);
+          }
+        ),
+    ];
+    say(what, keys: ['which_table'], actions: acts);
+  }
+
+  Future<void> confirmOrder(ParsedCommand cmd) async {
+    final desc = cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ');
+    final who = cmd.customer.isEmpty ? '' : ' باسم ${cmd.customer}';
+    final tName = cmd.tableName.isEmpty ? '' : ' اسمها ${cmd.tableName}';
+    final where = cmd.newTable ? 'طاولة جديدة$tName$who' : '${cmd.table?['name']}$who';
+    final head = cmd.lines.isEmpty ? 'هفتح $where' : 'هضيف $desc على $where';
+    say('$head. أأكد؟',
+        keys: ['adding'],
+        tail: cmd.lines.isEmpty ? '' : '${cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join(' و ')} ${cmd.table?['name'] ?? ''}',
+        actions: [
+          (
+            'تأكيد',
+            () async {
+              pending = null;
+              var table = cmd.table;
+              if (cmd.newTable) {
+                table = await createTable(name: cmd.tableName);
+                cmd.newTable = false;
+                cmd.table = table;
+              }
+              if (table == null) {
+                say('محتاج أعرف الطاولة الأول.', keys: ['not_understood']);
+                return;
+              }
+              if (cmd.customer.isNotEmpty) {
+                await Db.update('tables_config', {'customer_name': cmd.customer}, 'id=?', [table['id']], rowId: '${table['id']}');
+              }
+              for (final l in cmd.lines) {
+                final err = await addOrderLine('${table['id']}', l.item, l.qty);
+                if (err != null) {
+                  say(err);
+                  return;
+                }
+              }
+              if (cmd.customer.isNotEmpty) {
+                await Db.update('orders', {'customer_name': cmd.customer}, 'table_id=?', [table['id']]);
+              }
+              lastTableId = '${table['id']}';
+              final done = cmd.lines.isEmpty ? 'فتحت ${table['name']}$who' : 'اتضاف $desc على ${table['name']}$who';
+              say('تمام يا معلمي، $done.', keys: ['added'], tail: cmd.lines.isEmpty ? '${table['name']}' : desc);
+            }
+          ),
+          (
+            'إلغاء',
+            () {
+              pending = null;
+              say('تمام، لغيت الطلب.', keys: ['cancelled']);
+            }
+          ),
+        ]);
+  }
+
+  /// "شيل الشاي" / "امسح القهوة": reduces or deletes order lines on the table.
+  Future<void> removeLines(ParsedCommand cmd) async {
+    var table = cmd.table;
+    table ??= await _tableById(lastTableId);
+    if (table == null) return say('قول على أنهي طاولة أشيل منها.', keys: ['not_understood']);
+    final t = table;
+    final desc = cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ');
+    say('هشيل $desc من ${t['name']}. أأكد؟', keys: ['adding'], actions: [
+      (
+        'تأكيد',
+        () async {
+          for (final l in cmd.lines) {
+            final row = await Db.one('SELECT * FROM orders WHERE table_id=? AND item_name=?', [t['id'], l.item['name']]);
+            if (row == null) continue;
+            final left = int0(row['quantity']) - l.qty;
+            if (left <= 0) {
+              await Db.delete('orders', 'id=?', [row['id']], rowId: '${row['id']}');
+            } else {
+              await Db.update('orders', {'quantity': left}, 'id=?', [row['id']], rowId: '${row['id']}');
+            }
+          }
+          lastTableId = '${t['id']}';
+          say('تمام، شلت $desc من ${t['name']}.', keys: ['ok']);
+        }
+      ),
+      ('إلغاء', () => say('تمام، لغيت.', keys: ['cancelled'])),
+    ]);
+  }
+
+  Future<void> paySalaryByName(String name) async {
+    if (Session.shift == null) return say('افتح وردية الأول.', keys: ['no_shift']);
+    final emps = await Db.q('SELECT * FROM salary_employees');
+    final n = norm(name);
+    final hits = emps.where((e) => norm('${e['employee_name']}').contains(n) || n.contains(norm('${e['employee_name']}'))).toList();
+    if (hits.isEmpty) return say('مفيش موظف اسمه $name. الموظفين: ${emps.map((e) => '${e['employee_name']}').join('، ')}', keys: ['not_understood']);
+    final e = hits.first;
+    final amt = num0(e['daily_salary']);
+    final bd = bizDate();
+    final dup = await Db.one('SELECT id FROM salaries WHERE business_date=? AND employee_id=?', [bd, e['id']]);
+    say(dup == null
+        ? 'هصرف ${money(amt)} لـ ${e['employee_name']}. أأكد؟'
+        : '${e['employee_name']} اتصرفله النهارده قبل كده. تصرف تاني ${money(amt)}؟', keys: ['adding'], actions: [
+      (
+        'تأكيد',
+        () async {
+          final now = DateTime.now();
+          await Db.insert('salaries', {
+            'id': newId('sal_'), 'employee_id': e['id'], 'employee_name': e['employee_name'], 'amount': amt, 'paid_amount': amt,
+            'date': ymd(now), 'paid_by': Session.name, 'notes': '', 'status': 'paid', 'shift_id': Session.shiftId,
+            'month': two(now.month), 'year': '${now.year}', 'business_date': bd, 'time': ts(now),
+          });
+          say('تمام يا معلمي، اتصرف ${money(amt)} لـ ${e['employee_name']}.', keys: ['ok'], tail: '${e['employee_name']}');
+        }
+      ),
+      ('إلغاء', () => say('تمام، لغيت.', keys: ['cancelled'])),
+    ]);
+  }
+
+  Future<void> addExpenseByVoice(String desc, double amount) async {
+    if (Session.shift == null) return say('افتح وردية الأول.', keys: ['no_shift']);
+    if (amount <= 0 || desc.isEmpty) return say('محتاج وصف المصروف والمبلغ. مثال: سجل مصروف كهربا 200', keys: ['not_understood']);
+    say('هسجل مصروف $desc بمبلغ ${money(amount)}. أأكد؟', keys: ['adding'], tail: '$desc $amount', actions: [
+      (
+        'تأكيد',
+        () async {
+          final now = DateTime.now();
+          await Db.insert('expenses', {
+            'id': newId('exp_'), 'shift_id': Session.shiftId, 'description': desc, 'amount': amount, 'time': ts(now),
+            'business_date': bizDate(now), 'cashier': Session.name, 'month': two(now.month), 'year': '${now.year}',
+          });
+          say('تمام، اتسجل مصروف ${money(amount)} على $desc.', keys: ['ok'], tail: desc);
+        }
+      ),
+      ('إلغاء', () => say('تمام، لغيت.', keys: ['cancelled'])),
+    ]);
+  }
+
+  Future<void> setCustomerByVoice(Map<String, Object?>? table, String name) async {
+    var t = table;
+    t ??= await _tableById(lastTableId);
+    if (t == null) return say('قول رقم الطاولة كمان. مثال: عميل ترابيزة 3 اسمه محمد', keys: ['not_understood']);
+    final tb = t;
+    await Db.update('tables_config', {'customer_name': name}, 'id=?', [tb['id']], rowId: '${tb['id']}');
+    await Db.update('orders', {'customer_name': name}, 'table_id=?', [tb['id']]);
+    lastTableId = '${tb['id']}';
+    say('تمام، ${tb['name']} بقى باسم $name.', keys: ['ok'], tail: name);
+  }
+
+  Future<void> answerQuery(String q) async {
+    final bd = bizDate();
+    if (q == 'sales') {
+      final st = await Biz.stats(bd);
+      final total = money(st['total_sales']!);
+      return say('مبيعات النهارده $total في ${st['count']!.round()} عملية، والمصروفات ${money(st['expenses']!)}.',
+          keys: ['sales_today'], tail: '$total جنيه، في ${st['count']!.round()} عملية');
+    }
+    if (q == 'drawer') {
+      if (Session.shift == null) return say('مفيش وردية مفتوحة.', keys: ['no_shift']);
+      final st = await Biz.stats(bd);
+      final cash = money(st['expected']!);
+      return say('كاش الدرج المتوقع دلوقتي $cash.', keys: ['drawer_is'], tail: '$cash جنيه');
+    }
+    if (q == 'low') {
+      final low = await lowStock();
+      if (low.isEmpty) return say('مفيش نواقص في المخزون.', keys: ['no_low']);
+      final names = low.take(8).map((e) => '${e['name']} (${num0(e['stock'])})').join('، ');
+      return say('النواقص: $names.', keys: ['low_intro'], tail: names);
+    }
+    if (q == 'open') {
+      final r = await Db.q('SELECT (SELECT name FROM tables_config x WHERE x.id=o.table_id) name, SUM(price*quantity) t FROM orders o GROUP BY table_id');
+      if (r.isEmpty) return say('مفيش طاولات مفتوحة.', keys: ['no_open']);
+      final names = r.map((e) => '${e['name']} ${money(num0(e['t']))}').join('، ');
+      return say('الطاولات المفتوحة: $names.', keys: ['open_intro'], tail: names);
+    }
+    if (q == 'sales_y' || q == 'expenses_y' || q == 'summary' || q == 'summary_y') {
+      final day = (q == 'sales_y' || q == 'summary_y') ? bizDate(DateTime.now().subtract(const Duration(days: 1))) : bd;
+      final st = await Biz.stats(day);
+      final total = money(st['total_sales']!);
+      final exp = money(st['expenses']!);
+      if (q == 'sales_y') return say('مبيعات امبارح $total في ${st['count']!.round()} عملية.', keys: ['sales_today'], tail: '$total جنيه');
+      if (q == 'expenses_y') return say('مصاريف امبارح $exp.', keys: ['sales_today'], tail: '$exp جنيه');
+      return say('ملخص $day: مبيعات $total، مصروفات $exp، صافي ${money(st['total_sales']! - st['expenses']!)}، عدد العمليات ${st['count']!.round()}.',
+          keys: ['sales_today'], tail: '$total جنيه');
+    }
+    if (q == 'expenses') {
+      final st = await Biz.stats(bd);
+      final exp = money(st['expenses']!);
+      return say('مصاريف النهارده $exp.', keys: ['sales_today'], tail: '$exp جنيه');
+    }
+    if (q == 'salary') {
+      final r = await Db.q('SELECT employee_name, paid_amount FROM salaries WHERE business_date=?', [bd]);
+      final tot = r.fold<double>(0, (x, e) => x + num0(e['paid_amount']));
+      if (r.isEmpty) return say('مفيش رواتب اتصرفت النهارده.', keys: ['no_low']);
+      return say('رواتب النهارده ${money(tot)} لـ ${r.map((e) => '${e['employee_name']}').join('، ')}.', keys: ['sales_today'], tail: money(tot));
+    }
+    if (q == 'top') {
+      final r = await Db.q('SELECT item_name, SUM(quantity) q, SUM(price*quantity) t FROM sales WHERE business_date=? GROUP BY item_name ORDER BY q DESC LIMIT 5', [bd]);
+      if (r.isEmpty) return say('مفيش مبيعات النهارده لسه.', keys: ['no_low']);
+      final names = r.map((e) => '${e['item_name']} (${int0(e['q'])})').join('، ');
+      return say('الأكتر مبيعاً النهارده: $names.', keys: ['open_intro'], tail: names);
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.of(c).viewInsets.bottom),
+        child: Container(
+          height: MediaQuery.of(c).size.height * 0.72,
+          decoration: const BoxDecoration(
+              gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF34261D), Color(0xFF1B120C)]),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              border: Border(top: BorderSide(color: gold, width: 1.5))),
+          child: Column(children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 8, 6),
+              child: Row(children: [
+                Container(padding: const EdgeInsets.all(8), decoration: const BoxDecoration(shape: BoxShape.circle, color: gold), child: const Icon(Icons.coffee_rounded, color: Color(0xFF241912))),
+                const SizedBox(width: 10),
+                const Expanded(child: Text('القهوجي', style: TextStyle(color: gold, fontSize: 20, fontWeight: FontWeight.bold))),
+                IconButton(
+                    tooltip: 'الرد الصوتي',
+                    icon: Icon(voiceReply ? Icons.volume_up : Icons.volume_off, color: voiceReply ? gold : Colors.white38),
+                    onPressed: () {
+                      setState(() => voiceReply = !voiceReply);
+                      if (!voiceReply) Voice.stop();
+                    }),
+                IconButton(icon: const Icon(Icons.close, color: Colors.white70), onPressed: () => Navigator.pop(c)),
+              ]),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Row(children: [
+                Text('التعلم $learnPct%', style: const TextStyle(fontSize: 11.5, color: Colors.white70)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(6),
+                    child: LinearProgressIndicator(
+                      value: learnPct / 100,
+                      minHeight: 6,
+                      backgroundColor: const Color(0x33D4AF37),
+                      color: gold,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text('$learnPhrases جملة', style: const TextStyle(fontSize: 11, color: Colors.white54)),
+              ]),
+            ),
+            const Divider(color: Color(0x44D4AF37), height: 1),
+            Expanded(
+              child: ListView(controller: scroll, padding: const EdgeInsets.all(12), children: [
+                for (final m in msgs)
+                  Align(
+                    alignment: m.mine ? AlignmentDirectional.centerStart : AlignmentDirectional.centerEnd,
+                    child: Container(
+                      constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width * 0.78),
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: m.mine ? const Color(0xFF5A4030) : const Color(0xFF2E2118),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: m.mine ? Colors.transparent : const Color(0x55D4AF37)),
+                      ),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text(m.text, style: const TextStyle(fontSize: 14.5, height: 1.4)),
+                        if (m.actions.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Wrap(spacing: 8, children: [
+                              for (final a in m.actions)
+                                a.$1 == 'تأكيد' ? FilledButton(onPressed: a.$2, child: Text(a.$1)) : OutlinedButton(onPressed: a.$2, child: Text(a.$1)),
+                            ]),
+                          ),
+                      ]),
+                    ),
+                  ),
+              ]),
+            ),
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
+                child: Row(children: [
+                  Expanded(
+                      child: TextField(
+                    controller: input,
+                    onSubmitted: (_) => send(),
+                    decoration: InputDecoration(
+                        hintText: listening ? 'بسمعك... $recSec ث' : 'اكتب طلبك هنا',
+                        isDense: true,
+                        prefixIcon: listening
+                            ? Padding(
+                                padding: const EdgeInsets.all(10),
+                                child: Container(width: 10, height: 10, decoration: const BoxDecoration(color: Colors.redAccent, shape: BoxShape.circle)),
+                              )
+                            : null,
+                        prefixIconConstraints: const BoxConstraints(minWidth: 30, minHeight: 30)),
+                  )),
+                  const SizedBox(width: 6),
+                  IconButton.filled(onPressed: send, icon: const Icon(Icons.send)),
+                  const SizedBox(width: 4),
+                  IconButton.filled(
+                      style: IconButton.styleFrom(backgroundColor: listening ? Colors.redAccent : gold, foregroundColor: Colors.black),
+                      onPressed: listen,
+                      icon: Icon(listening ? Icons.stop : Icons.mic)),
+                ]),
+              ),
+            ),
+          ]),
+        ),
+      );
+}
