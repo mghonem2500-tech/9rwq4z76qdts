@@ -69,7 +69,7 @@ bool can(String key) {
 
 // ---------------- Sync (Supabase REST, offline queue) ----------------
 class Sync {
-  static final status = ValueNotifier<String>('offline'); // offline, online, syncing, error, nosetup
+  static final status = ValueNotifier<String>('syncing'); // starts as "connecting"; offline, online, syncing, error, nosetup
   static final pending = ValueNotifier<int>(0);
   static String lastError = '';
   static Timer? _t;
@@ -142,7 +142,7 @@ class Sync {
     _t = Timer.periodic(const Duration(seconds: 10), (_) {
       _tick++;
       final stuck = status.value == 'error';
-      if (pending.value > 0 && !stuck) {
+      if ((pending.value > 0 && !stuck) || status.value == 'offline') {
         run();
       } else if (_tick % 6 == 0) {
         run();
@@ -151,14 +151,36 @@ class Sync {
     run();
   }
 
-  /// Checks the internet. Right after the app comes back from the background Android may need a second to restore the network,
-  /// so a failed lookup is retried before we call it "no internet".
+  /// Why the last connection check failed (shown to the user).
+  static String netReason = '';
+
+  /// Real check: one request to the Supabase address (any HTTP answer, even 401, means we are connected).
+  /// Not DNS-only: private DNS, VPN or filtered DNS can block a lookup while the server is reachable.
+  /// Retries for a few seconds because right after opening or resuming Android may need a moment to bring the network up.
   static Future<bool> hasNet() async {
+    final conf = await cfg();
+    final base = conf?.$1 ?? 'https://vtzwhrijmtbjapfcezny.supabase.co';
     for (var i = 0; i < 3; i++) {
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
       try {
-        final r = await InternetAddress.lookup('example.com').timeout(const Duration(seconds: 4));
-        if (r.isNotEmpty) return true;
-      } catch (_) {}
+        final r = await c.openUrl('GET', Uri.parse('$base/rest/v1/'));
+        if (conf != null) r.headers.set('apikey', conf.$2);
+        final res = await r.close().timeout(const Duration(seconds: 5));
+        await res.drain<void>();
+        netReason = '';
+        return true;
+      } on SocketException catch (e) {
+        final s = e.message.toLowerCase() + '${e.osError?.message}'.toLowerCase();
+        netReason = s.contains('lookup') || s.contains('resolve') ? 'مفيش وصول للسيرفر (مشكلة DNS أو شبكة)' : 'مفيش اتصال بالإنترنت';
+      } on HandshakeException {
+        netReason = 'الاتصال الآمن بالسيرفر فشل (تاريخ التليفون أو شبكة بتعترض)';
+      } on TimeoutException {
+        netReason = 'الشبكة بطيئة أوي والسيرفر مردش';
+      } catch (_) {
+        netReason = 'مفيش اتصال بالسيرفر';
+      } finally {
+        c.close(force: true);
+      }
       if (i < 2) await Future.delayed(const Duration(milliseconds: 1500));
     }
     return false;
@@ -204,7 +226,7 @@ class Sync {
   static Future<String> test() async {
     final conf = await cfg();
     if (conf == null) return 'مفيش رابط أو مفتاح Supabase';
-    if (!await hasNet()) return 'مفيش إنترنت';
+    if (!await hasNet()) return netReason.isEmpty ? 'مفيش إنترنت' : netReason;
     try {
       final r = await _req('GET', '${conf.$1}/rest/v1/items?select=*&limit=1', conf.$2);
       final code = r['code'] as int;
@@ -433,6 +455,59 @@ class Sync {
       } catch (_) {}
     }
     return out;
+  }
+
+  /// Rows that exist on this phone but not on the server, per table (compares primary keys with the server).
+  static Future<Map<String, List<String>>> missingOnServer() async {
+    final conf = await cfg();
+    if (conf == null) throw 'حط رابط المشروع والمفتاح الأول';
+    final out = <String, List<String>>{};
+    for (final t in syncTables) {
+      final pk = pkOf[t] ?? 'id';
+      List<Map<String, Object?>> local;
+      try {
+        local = await Db.q('SELECT "$pk" AS k FROM "$t"');
+      } catch (_) {
+        continue;
+      }
+      if (local.isEmpty) continue;
+      final remote = <String>{};
+      var off = 0;
+      var skip = false;
+      while (true) {
+        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+        if (optionalTables.contains(t) && _tableMissing(r)) {
+          skip = true;
+          break;
+        }
+        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
+        final list = jsonDecode('${r['body']}') as List;
+        for (final e in list) {
+          remote.add('${(e as Map)[pk]}');
+        }
+        if (list.length < 1000) break;
+        off += 1000;
+      }
+      if (skip) continue;
+      final miss = [for (final l in local) if (!remote.contains('${l['k']}')) '${l['k']}'];
+      if (miss.isNotEmpty) out[t] = miss;
+    }
+    return out;
+  }
+
+  /// Queues only the given rows (table -> primary keys).
+  static Future<int> queueRows(Map<String, List<String>> rows) async {
+    var n = 0;
+    final now = ts(DateTime.now());
+    for (final e in rows.entries) {
+      for (final id in e.value) {
+        await Db.d.insert('sync_queue', {'tbl': e.key, 'row_id': id, 'op': 'upsert', 'created_at': now, 'done': 0});
+        n++;
+      }
+    }
+    await refreshPending();
+    run();
+    return n;
   }
 
   static final uploadNote = ValueNotifier<String>('');
@@ -1077,9 +1152,9 @@ class _SettingsPageState extends State<SettingsPage> {
               final txt = ok
                   ? 'متصل ومتزامن'
                   : s == 'syncing'
-                      ? 'بيتزامن... (فاضل $pend)'
+                      ? (pend == 0 ? 'بيتصل بالسيرفر...' : 'بيتزامن... (فاضل $pend)')
                       : s == 'offline'
-                          ? 'مفيش إنترنت دلوقتي، هيكمل لوحده لما يرجع'
+                          ? 'مش متصل دلوقتي: ${Sync.netReason.isEmpty ? 'مفيش إنترنت' : Sync.netReason}. هيكمل لوحده أول ما يرجع.'
                           : s == 'nosetup'
                               ? 'الاتصال لسه مش متظبط'
                               : Sync.plainError();
@@ -1106,7 +1181,7 @@ class _SettingsPageState extends State<SettingsPage> {
             Text('إزاي بتشتغل', style: TextStyle(fontWeight: FontWeight.bold, color: gold)),
             SizedBox(height: 6),
             Text('التطبيق بيتصل لوحده من غير أي تسجيل، وأي تعديل بيترفع تلقائي.', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('على التليفون اللي فيه البيانات القديمة: اضغط "رفع كل البيانات القديمة" مرة واحدة ووافق على العدد.', style: TextStyle(fontSize: 12.5, height: 1.5)),
+            Text('على التليفون اللي فيه البيانات القديمة: اضغط "مقارنة ورفع الناقص": بيقارن بالسيرفر وبيرفع الصفوف الناقصة بس.', style: TextStyle(fontSize: 12.5, height: 1.5)),
             Text('على أي تليفون جديد: بيحمّل البيانات أول ما تفتحه، بعد ما توافق على العدد.', style: TextStyle(fontSize: 12.5, height: 1.5)),
           ]),
         ),
@@ -1129,36 +1204,49 @@ class _SettingsPageState extends State<SettingsPage> {
               child: const Text('اختبار الاتصال')),
           OutlinedButton(
               onPressed: () async {
-                final prev = await Sync.uploadPreview();
-                final total = prev.values.fold<int>(0, (a, b) => a + b);
+                if (c.mounted) toast(c, 'بيقارن بياناتك بالسيرفر...');
+                Map<String, List<String>> miss;
+                try {
+                  miss = await Sync.missingOnServer();
+                } catch (e) {
+                  if (c.mounted) toast(c, 'مقدرتش أقارن مع السيرفر دلوقتي: ${Sync.netReason.isEmpty ? 'جرّب تاني بعد شوية' : Sync.netReason}');
+                  return;
+                }
                 if (!c.mounted) return;
+                final total = miss.values.fold<int>(0, (a, b) => a + b.length);
                 if (total == 0) {
-                  toast(c, 'مفيش بيانات تترفع');
+                  await showDialog<void>(
+                      context: c,
+                      builder: (_) => AlertDialog(
+                            title: const Text('البيانات'),
+                            content: const Text('كل بياناتك مرفوعة بالفعل (متطابق مع السيرفر). مفيش حاجة تترفع.'),
+                            actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('تمام'))],
+                          ));
                   return;
                 }
                 final ok = await showDialog<bool>(
                     context: c,
                     builder: (_) => AlertDialog(
-                          title: const Text('رفع البيانات للسيرفر'),
+                          title: const Text('فيه بيانات ناقصة على السيرفر'),
                           content: SingleChildScrollView(
                             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                              Text('هيترفع $total صف من ${prev.length} جدول مرة واحدة. متأكد؟'),
+                              Text('فيه $total صف على التليفون مش موجود على السيرفر، هيترفعوا هما بس. متأكد؟'),
                               const SizedBox(height: 8),
-                              for (final e in prev.entries.take(8)) Text('• ${e.key}: ${e.value}', style: const TextStyle(fontSize: 12)),
-                              if (prev.length > 8) Text('• و${prev.length - 8} جدول كمان', style: const TextStyle(fontSize: 12)),
+                              for (final e in miss.entries.take(8)) Text('• ${e.key}: ${e.value.length}', style: const TextStyle(fontSize: 12)),
+                              if (miss.length > 8) Text('• و${miss.length - 8} جدول كمان', style: const TextStyle(fontSize: 12)),
                             ]),
                           ),
                           actions: [
                             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('لأ')),
-                            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('ارفع')),
+                            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('ارفع الناقص')),
                           ],
                         ));
                 if (ok != true) return;
-                final n = await Sync.queueAll();
+                final n = await Sync.queueRows(miss);
                 await Db.setKv('initial_upload_done', '1');
-                if (c.mounted) toast(c, 'اتجهز رفع $total صف ($n جدول)');
+                if (c.mounted) toast(c, 'اتجهز رفع $n صف');
               },
-              child: const Text('رفع كل البيانات القديمة')),
+              child: const Text('مقارنة ورفع الناقص')),
         ]),
         const SizedBox(height: 10),
         ValueListenableBuilder<String>(valueListenable: Sync.status, builder: (c, s, _) => Text('الحالة: $s  ${Sync.lastError.isEmpty ? '' : '\n${Sync.lastError}'}')),

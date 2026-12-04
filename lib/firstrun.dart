@@ -39,7 +39,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
       final counts = await Sync.remoteCounts();
       final total = counts.values.fold<int>(0, (a, b) => a + b);
       if (total == 0) {
-        setState(() => msg = 'مفيش بيانات على السيرفر لسه. ارفعها الأول من التليفون الأصلي (الإعدادات > رفع كل البيانات القديمة).');
+        setState(() => msg = 'مفيش بيانات على السيرفر لسه. ارفعها الأول من التليفون الأصلي (الإعدادات > مقارنة ورفع الناقص).');
         return;
       }
       if (!((counts['users'] ?? 0) > 0)) {

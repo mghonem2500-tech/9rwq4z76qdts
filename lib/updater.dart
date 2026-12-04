@@ -7,7 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'core.dart';
 
 /// Must match the number after "+" in pubspec.yaml (a test checks this).
-const int kBuildNumber = 25;
+const int kBuildNumber = 26;
 
 /// What is shown and compared: the build number Android reports for the installed package (set at startup).
 int currentBuild = kBuildNumber;
