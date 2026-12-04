@@ -300,7 +300,7 @@ create table if not exists public."shifts" (
   "start_cash" double precision,
   "shift_type" text,
   "business_date" text,
-  "cashier_id" bigint
+  "cashier_id" text
 );
 alter table public."shifts" enable row level security;
 alter table public."shifts" add column if not exists owner_id uuid default auth.uid();
@@ -449,7 +449,7 @@ create table if not exists public."inventory_logs" (
   "new_stock" double precision,
   "difference" double precision,
   "action" text,
-  "user_id" bigint,
+  "user_id" text,
   "created_at" text
 );
 alter table public."inventory_logs" enable row level security;

@@ -1,0 +1,75 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ffi' show DynamicLibrary;
+import 'package:sqlite3/open.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:cafe_cashier/core.dart';
+import 'package:cafe_cashier/main.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('queue dedupe, collapse of bloated queue, stuck table does not block others', () async {
+    HttpOverrides.global = null;
+    open.overrideFor(OperatingSystem.linux, () => DynamicLibrary.open('libsqlite3.so.0'));
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    final dir = Directory.systemTemp.createTempSync();
+    File('${dir.path}/cafe.db').writeAsBytesSync(File('assets/cafe.db').readAsBytesSync());
+    Db.d = await databaseFactoryFfi.openDatabase('${dir.path}/cafe.db');
+    await Db.d.execute('DROP TABLE IF EXISTS sync_queue');
+    await Db.d.execute('CREATE TABLE sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, row_id TEXT, op TEXT, created_at TEXT, done INTEGER DEFAULT 0)');
+    final items = (await Db.q('SELECT COUNT(*) n FROM items')).first['n'] as int;
+    // old bloated queue: every item twice + 3 finished
+    for (var k = 0; k < 2; k++) {
+      await Db.d.execute("INSERT INTO sync_queue (tbl,row_id,op,created_at,done) SELECT 'items', id, 'upsert', 'x', 0 FROM items");
+    }
+    await Db.d.execute("INSERT INTO sync_queue (tbl,row_id,op,created_at,done) VALUES ('items','zz','upsert','x',1)");
+    await Db.migrate(Db.d);
+    expect((await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'], items);
+    expect((await Db.q('SELECT COUNT(*) n FROM items')).first['n'], items, reason: 'no data lost');
+    // re-queue everything again: no growth
+    await Sync.queueAll(run_: false);
+    await Sync.queueAll(run_: false);
+    final n1 = (await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'] as int;
+    await Sync.queueAll(run_: false);
+    expect((await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'], n1);
+    // server: shifts always 400, everything else ok
+    final store = <String, int>{};
+    final srv = await HttpServer.bind('127.0.0.1', 0);
+    srv.listen((req) async {
+      final t = req.uri.pathSegments.last;
+      final body = await utf8.decoder.bind(req).join();
+      if (req.method == 'POST') {
+        if (t == 'shifts') {
+          req.response.statusCode = 400;
+          req.response.write('{"code":"22P02","message":"invalid input syntax for type bigint"}');
+        } else {
+          store[t] = (store[t] ?? 0) + (jsonDecode(body) as List).length;
+          req.response.statusCode = 201;
+        }
+      } else {
+        req.response.write('[]');
+      }
+      await req.response.close();
+    });
+    await Db.setKv('supabase_url', 'http://127.0.0.1:${srv.port}');
+    await Db.setKv('supabase_key', 'sb_x');
+    await Db.setKv('initial_upload_done', '1');
+    final before = (await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'] as int;
+    await Sync.run(force: true);
+    expect(Sync.status.value, 'error');
+    expect(Sync.failedTables.keys, contains('shifts'));
+    expect(Sync.plainError(), contains('shifts'));
+    expect(store['items'], items, reason: 'other tables still upload');
+    final left = (await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'] as int;
+    final shiftsQ = (await Db.q("SELECT COUNT(*) n FROM sync_queue WHERE done=0 AND tbl='shifts'")).first['n'] as int;
+    expect(left, shiftsQ, reason: 'only the stuck table stays queued');
+    // taps while stuck never grow the queue
+    await Sync.run(force: true);
+    await Sync.run(force: true);
+    expect((await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'], left);
+    expect(left < before, true);
+    await srv.close(force: true);
+  }, timeout: const Timeout(Duration(seconds: 120)));
+}

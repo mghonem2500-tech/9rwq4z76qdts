@@ -34,7 +34,7 @@ class Db {
   static final changes = ValueNotifier<int>(0);
 
   /// Bump when a migration is added. 0/1 = builds up to v20 (user_version was never set).
-  static const schemaVersion = 2;
+  static const schemaVersion = 3;
 
   static Future<void> open() async {
     final dir = await getDatabasesPath();
@@ -119,6 +119,12 @@ class Db {
         await d.execute(ddl);
       } catch (_) {}
     }
+    // v3: the sync queue grew with duplicates. Keep ONE entry per table+row (latest wins), drop finished ones,
+    // and make the database itself refuse duplicates from now on. Only the queue bookkeeping changes, no business row.
+    await d.execute('DELETE FROM sync_queue WHERE done=1');
+    await d.execute('DELETE FROM sync_queue WHERE done=0 AND id NOT IN (SELECT MAX(id) FROM sync_queue WHERE done=0 GROUP BY tbl, row_id)');
+    await d.execute('CREATE INDEX IF NOT EXISTS sync_queue_ix ON sync_queue (tbl, row_id, done)');
+    await d.execute('CREATE TRIGGER IF NOT EXISTS sync_queue_dedupe BEFORE INSERT ON sync_queue BEGIN DELETE FROM sync_queue WHERE done=0 AND tbl=NEW.tbl AND row_id IS NEW.row_id; END');
     final uv = (await d.rawQuery('PRAGMA user_version')).first.values.first as int;
     if (uv < schemaVersion) await d.execute('PRAGMA user_version = $schemaVersion');
   }

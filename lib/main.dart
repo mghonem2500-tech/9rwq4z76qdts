@@ -182,20 +182,30 @@ class Sync {
       // First connect: upload the existing local data once, by itself (only if the server has no business data yet,
       // so a second phone can never push old rows over newer server rows).
       await _autoInitialUpload();
-      for (var i = 0; i < 100 && pending.value > 0; i++) {
+      failedTables.clear();
+      var madeProgress = false;
+      for (var i = 0; i < 400 && pending.value > 0; i++) {
         status.value = 'syncing';
-        await _push(conf);
+        final p = await _push(conf);
         await refreshPending();
+        if (!p) break;
+        madeProgress = true;
       }
       if (force || _lastPull == null || DateTime.now().difference(_lastPull!).inMinutes >= 3) {
         await _pull(conf);
         _lastPull = DateTime.now();
       }
+      await Db.d.rawDelete('DELETE FROM sync_queue WHERE done=1');
       await refreshPending();
-      status.value = pending.value > 0 ? 'syncing' : 'online';
-      lastError = '';
       lastSync = DateTime.now();
-      if (pending.value > 0) Future.delayed(const Duration(seconds: 1), run);
+      if (failedTables.isNotEmpty) {
+        status.value = 'error';
+      } else {
+        lastError = '';
+        status.value = pending.value > 0 ? 'syncing' : 'online';
+        // Only come back quickly when something moved; never hammer the server on a stuck queue.
+        if (pending.value > 0 && madeProgress) Future.delayed(const Duration(seconds: 1), run);
+      }
     } catch (e) {
       lastError = '$e';
       status.value = 'error';
@@ -219,14 +229,31 @@ class Sync {
 
   static Future<bool> _ensureToken() async => true;
 
-  static Future<void> _push((String, String) conf) async {
-    final rows = await Db.q('SELECT * FROM sync_queue WHERE done=0 ORDER BY id LIMIT 400');
-    final byTable = <String, List<Map<String, Object?>>>{};
-    for (final r in rows) {
-      byTable.putIfAbsent('${r['tbl']}', () => []).add(r);
-    }
-    for (final e in byTable.entries) {
+  /// Tables that failed in the current run (table -> short reason). A failed table never blocks the others.
+  static final failedTables = <String, String>{};
+
+  static String _why(Object err) {
+    final s = '$err';
+    if (s.contains('22P02') || s.contains('invalid input syntax')) return 'نوع عمود مش متوافق على السيرفر';
+    if (s.contains('42501') || s.contains(' 401') || s.contains(' 403')) return 'صلاحيات السيرفر مش مفتوحة';
+    if (s.contains('23502') || s.contains('PGRST204') || s.contains('42703')) return 'عمود ناقص على السيرفر';
+    if (s.contains('PGRST205') || s.contains(' 404')) return 'الجدول مش موجود على السيرفر';
+    if (RegExp(r' 5\d\d').hasMatch(s)) return 'السيرفر مشغول';
+    if (s.contains('Socket') || s.contains('Timeout')) return 'الاتصال ضعيف';
+    return 'خطأ غير متوقع';
+  }
+
+  /// Pushes each table on its own. Returns true if at least one table made progress.
+  static Future<bool> _push((String, String) conf) async {
+    var progress = false;
+    final tabs = [for (final r in await Db.q('SELECT DISTINCT tbl FROM sync_queue WHERE done=0')) '${r['tbl']}'];
+    for (final tb in tabs) {
+      if (failedTables.containsKey(tb)) continue;
+      final rows = await Db.q('SELECT * FROM sync_queue WHERE done=0 AND tbl=? ORDER BY id LIMIT 400', [tb]);
+      final byTable = <String, List<Map<String, Object?>>>{tb: rows};
+      for (final e in byTable.entries) {
       final t = e.key;
+      try {
       if (!syncTables.contains(t)) {
         await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE tbl=?', [t]);
         continue;
@@ -264,12 +291,20 @@ class Sync {
       for (final q in e.value) {
         await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE id=?', [q['id']]);
       }
+      progress = true;
+      } catch (err) {
+        failedTables[t] = _why(err);
+        lastError = '$t: $err';
+      }
+      }
     }
+    return progress;
   }
 
   /// Download rows other devices added/changed. Local unsynced rows always win; deletes are not pulled.
   static Future<void> _pull((String, String) conf) async {
     for (final t in syncTables) {
+      try {
       final pk = pkOf[t] ?? 'id';
       final cols = {for (final c in await Db.q('PRAGMA table_info("$t")')) '${c['name']}'};
       if (cols.isEmpty) continue;
@@ -293,6 +328,10 @@ class Sync {
         await batch.commit(noResult: true);
         if (list.length < 1000) break;
         off += 1000;
+      }
+      } catch (err) {
+        failedTables.putIfAbsent(t, () => _why(err));
+        lastError = '$t: $err';
       }
     }
     _bump = DateTime.now();
@@ -345,8 +384,13 @@ class Sync {
 
   /// Plain Arabic for the last sync error (never a raw server message on the main line).
   static String plainError() {
+    if (failedTables.isNotEmpty) {
+      final parts = [for (final e in failedTables.entries.take(3)) '${e.key} (${e.value})'];
+      final more = failedTables.length > 3 ? ' و${failedTables.length - 3} كمان' : '';
+      return 'فشل رفع جدول: ${parts.join('، ')}$more. باقي الجداول بتكمل عادي.';
+    }
     final e = lastError;
-    if (e.contains('42501') || e.contains('401') || e.contains('403')) return 'السيرفر لسه مش جاهز لاستقبال البيانات (محتاج ملف الـ SQL الجديد)';
+    if (e.contains('42501') || e.contains('401') || e.contains('403')) return 'السيرفر لسه مش جاهز لاستقبال البيانات (محتاج ملف الـ SQL)';
     if (e.contains('PGRST205') || e.contains('404')) return 'جداول السيرفر لسه ناقصة (محتاج ملف الـ SQL)';
     if (e.isEmpty) return 'بيحاول يتصل...';
     return 'في مشكلة في المزامنة، هيحاول تاني لوحده';
@@ -1026,8 +1070,5 @@ class _SettingsPageState extends State<SettingsPage> {
         ValueListenableBuilder<String>(valueListenable: Sync.status, builder: (c, s, _) => Text('الحالة: $s  ${Sync.lastError.isEmpty ? '' : '\n${Sync.lastError}'}')),
         ValueListenableBuilder<int>(valueListenable: Sync.pending, builder: (c, n, _) => Text('في انتظار الرفع: $n')),
         const Divider(height: 30),
-        const Text('ملاحظة: بيانات المستخدمين وكلمات المرور مش بتتزامن، ومفيش جدول مستخدمين على السيرفر أصلاً.'),
-        const SizedBox(height: 6),
-        const Text('المزامنة محتاجة تسجيل دخول لحساب الكافيه على Supabase (نفس الحساب على كل جهاز). من غير تسجيل دخول مفيش قراءة ولا كتابة على السيرفر.', style: TextStyle(fontSize: 12, color: Colors.white60)),
       ]);
 }
