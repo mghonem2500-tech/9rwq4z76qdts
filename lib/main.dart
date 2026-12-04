@@ -13,6 +13,8 @@ import 'pages2.dart';
 import 'pages3.dart';
 import 'home.dart';
 import 'assistant.dart';
+import 'updater.dart';
+import 'firstrun.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,11 +30,17 @@ Future<void> main() async {
   }
   if (await Db.kv('supabase_url') == null) {
     await Db.setKv('supabase_url', 'https://vtzwhrijmtbjapfcezny.supabase.co');
-    await Db.setKv('supabase_key', 'SUPABASE_PUBLISHABLE_KEY_HERE');
+    // Public update builds carry no key (it is already stored on the installed app); private builds pass --dart-define=SUPABASE_KEY=...
+    const k = String.fromEnvironment('SUPABASE_KEY');
+    if (k.isNotEmpty) await Db.setKv('supabase_key', k);
   }
   await Sync.loadAuth();
   Sync.start();
   Widget home = const LoginPage();
+  try {
+    final nu = int0((await Db.one('SELECT COUNT(*) n FROM users'))?['n']);
+    if (nu == 0) home = const FirstRunPage();
+  } catch (_) {}
   try {
     final sid = await Db.kv('session_user');
     if (sid != null && sid.isNotEmpty) {
@@ -46,6 +54,7 @@ Future<void> main() async {
   } catch (_) {}
   await Prefs.load();
   runApp(CafeApp(home: home));
+  Updater.silentCheck();
 }
 
 bool can(String key) {
@@ -69,8 +78,11 @@ class Sync {
   static const syncTables = [
     'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
     'customers', 'categories', 'tables_config', 'suppliers', 'supplier_invoices', 'supplier_payments', 'shifts', 'salaries',
-    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders'
+    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders',
+    'users', 'settings'
   ];
+  /// Added after the first server setup: if the server table is missing these are skipped instead of failing the whole sync.
+  static const optionalTables = {'users', 'settings'};
 
   static void start() {
     _t?.cancel();
@@ -99,7 +111,8 @@ class Sync {
   }
 
   static Future<void> refreshPending() async {
-    final n = await Db.one('SELECT COUNT(*) n FROM sync_queue WHERE done=0');
+    final skip = _missingTables.map((e) => "'$e'").join(',');
+    final n = await Db.one('SELECT COUNT(*) n FROM sync_queue WHERE done=0${skip.isEmpty ? '' : ' AND tbl NOT IN ($skip)'}');
     pending.value = int0(n?['n']);
   }
 
@@ -144,6 +157,8 @@ class Sync {
     }
   }
 
+  static final _missingTables = <String>{};
+  static bool _tableMissing(Map<String, dynamic> r) => (r['code'] as int) == 404 || '${r['body']}'.contains('PGRST205');
   static DateTime? _lastPull;
   static DateTime _bump = DateTime(2000);
   static Future<void> run({bool force = false}) async {
@@ -298,6 +313,9 @@ class Sync {
         await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE tbl=?', [t]);
         continue;
       }
+      if (optionalTables.contains(t) && _missingTables.contains(t)) {
+        continue; // server table not created yet: keep rows queued
+      }
       final pk = pkOf[t] ?? 'id';
       final ups = <String>{}, dels = <String>[];
       for (final q in e.value) {
@@ -319,6 +337,10 @@ class Sync {
       for (var i = 0; i < data.length; i += 200) {
         final chunk = data.sublist(i, i + 200 > data.length ? data.length : i + 200);
         final r = await _req('POST', '${conf.$1}/rest/v1/$t?on_conflict=$pk', conf.$2, chunk, {'Prefer': 'resolution=merge-duplicates,return=minimal'});
+        if (optionalTables.contains(t) && _tableMissing(r)) {
+          _missingTables.add(t);
+          break;
+        }
         if ((r['code'] as int) >= 300) throw 'POST $t: ${r['code']} ${r['body']}';
       }
       for (final q in e.value) {
@@ -337,6 +359,10 @@ class Sync {
       var off = 0;
       while (true) {
         final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=*&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+        if (optionalTables.contains(t) && _tableMissing(r)) {
+          _missingTables.add(t);
+          break;
+        }
         if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
         final list = jsonDecode('${r['body']}') as List;
         final batch = Db.d.batch();
@@ -367,6 +393,61 @@ class Sync {
       } catch (_) {}
     }
     return out;
+  }
+
+  /// Exact number of rows on the server per table (for the first-download preview). Paged by primary key only.
+  static Future<Map<String, int>> remoteCounts() async {
+    final conf = await cfg();
+    if (conf == null) throw 'حط رابط المشروع والمفتاح الأول';
+    if (!await _ensureToken()) throw 'سجّل دخول الأول';
+    final out = <String, int>{};
+    for (final t in syncTables) {
+      final pk = pkOf[t] ?? 'id';
+      var n = 0, off = 0;
+      while (true) {
+        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+        if (optionalTables.contains(t) && _tableMissing(r)) {
+          _missingTables.add(t);
+          break;
+        }
+        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
+        final len = (jsonDecode('${r['body']}') as List).length;
+        n += len;
+        if (len < 1000) break;
+        off += 1000;
+      }
+      if (n > 0) out[t] = n;
+    }
+    return out;
+  }
+
+  /// True when this phone holds no business data at all (fresh public install).
+  static Future<bool> localIsEmpty() async {
+    for (final t in syncTables) {
+      try {
+        final r = await Db.one('SELECT COUNT(*) n FROM "$t"');
+        if (int0(r?['n']) > 0) return false;
+      } catch (_) {}
+    }
+    return true;
+  }
+
+  /// Confirmed first download. Refuses (returns an Arabic message) unless the local database is completely empty,
+  /// so existing local data is never overwritten. Returns null on success.
+  static Future<String?> firstDownload() async {
+    if (!await localIsEmpty()) return 'التليفون ده فيه بيانات أصلاً. التحميل الأول بيشتغل على تليفون فاضي بس عشان ميمسحش حاجة.';
+    final conf = await cfg();
+    if (conf == null) return 'حط رابط المشروع والمفتاح الأول';
+    try {
+      if (!await _ensureToken()) return 'سجّل دخول الأول';
+      await _pull(conf);
+      await Db.d.rawUpdate('UPDATE sync_queue SET done=1');
+      await Db.setKv('initial_download_done', ts(DateTime.now()));
+      await refreshPending();
+      return null;
+    } catch (e) {
+      return 'فشل التحميل: $e';
+    }
   }
 
   static Future<int> queueAll({bool run_ = true}) async {
@@ -730,6 +811,7 @@ class UsersPage extends StatelessWidget {
                   map[k] = true;
                 }
                 await Db.exec('UPDATE users SET role=?, permissions=? WHERE id=?', [role, jsonEncode(map), u['id']]);
+                await Db.queueRow('users', u['id']);
                 Navigator.pop(d);
                 if (ctx.mounted) toast(ctx, 'تم حفظ صلاحيات ${u['display_name']}');
               },
@@ -762,8 +844,10 @@ class UsersPage extends StatelessWidget {
                     : role == 'manager'
                         ? '{"view_reports":true,"view_shift_reports":true,"view_expenses":true,"view_salaries":true,"view_suppliers":true,"view_inventory":true,"view_products":true,"view_pos":true,"all":false}'
                         : '{"view_pos":true,"view_sales":true,"view_shift_reports":true,"view_products":true,"view_inventory":true,"view_expenses":true,"add_expenses":true,"view_salaries":true,"add_salaries":true,"all":false}';
+                final nid = newId('u_');
                 await Db.exec('INSERT INTO users (id, username, display_name, password, role, permissions, created_at, status) VALUES (?,?,?,?,?,?,?,?)',
-                    [newId('u_'), un, dn, BCrypt.hashpw(pw, BCrypt.gensalt()), role, perm, ts(DateTime.now()), 'active']);
+                    [nid, un, dn, BCrypt.hashpw(pw, BCrypt.gensalt()), role, perm, ts(DateTime.now()), 'active']);
+                await Db.queueRow('users', nid);
                 if (ctx.mounted) toast(ctx, 'تم إنشاء المستخدم $dn');
               }),
           body: ListView(children: [
@@ -781,11 +865,15 @@ class UsersPage extends StatelessWidget {
                         final pw = await askText(ctx, 'باسورد جديد لـ ${u['username']}');
                         if (pw == null || pw.length < 4) return;
                         await Db.exec('UPDATE users SET password=? WHERE id=?', [BCrypt.hashpw(pw, BCrypt.gensalt()), u['id']]);
+                        await Db.queueRow('users', u['id']);
                         if (ctx.mounted) toast(ctx, 'تم تغيير الباسورد');
                       }),
                   IconButton(
                       icon: Icon(u['status'] == 'active' ? Icons.block : Icons.check_circle),
-                      onPressed: () => Db.exec('UPDATE users SET status=? WHERE id=?', [u['status'] == 'active' ? 'inactive' : 'active', u['id']])),
+                      onPressed: () async {
+                        await Db.exec('UPDATE users SET status=? WHERE id=?', [u['status'] == 'active' ? 'inactive' : 'active', u['id']]);
+                        await Db.queueRow('users', u['id']);
+                      }),
                 ]),
               ),
           ]),
@@ -816,7 +904,64 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   @override
+  double? prog;
+  String upMsg = '';
+  Future<void> _checkUpdate(BuildContext c) async {
+    setState(() {
+      busy = true;
+      upMsg = 'بيدور على تحديث...';
+    });
+    final r = await Updater.check();
+    Updater.available.value = r.update;
+    upMsg = r.error ?? (r.update == null ? 'أنت على آخر نسخة (رقم $kBuildNumber).' : 'فيه تحديث جديد: نسخة ${r.update!.build}');
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _install(BuildContext c, UpdateInfo u) async {
+    final ok = await showDialog<bool>(
+        context: c,
+        builder: (_) => AlertDialog(
+              title: Text('تحديث إلى نسخة ${u.build}'),
+              content: const Text('هيتحمل التحديث وتفتح شاشة التثبيت. بياناتك هتفضل زي ما هي، وبناخد نسخة احتياطية منها قبل ما التحديث يشتغل.'),
+              actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')), FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('حمّل وثبّت'))],
+            ));
+    if (ok != true) return;
+    setState(() {
+      busy = true;
+      prog = 0;
+      upMsg = 'بيحمّل التحديث...';
+    });
+    final err = await Updater.downloadAndInstall(u, (p) {
+      if (mounted) setState(() => prog = p);
+    });
+    upMsg = err ?? 'اتفتحت شاشة التثبيت. اضغط "تثبيت".';
+    if (mounted) setState(() {
+      busy = false;
+      prog = null;
+    });
+  }
+
+  Widget _updateCard(BuildContext c) => ValueListenableBuilder<UpdateInfo?>(
+      valueListenable: Updater.available,
+      builder: (_, u, __) => Container(
+            margin: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(color: const Color(0x14FFFFFF), borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0x33D4AF37))),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('تحديث التطبيق (النسخة الحالية $kBuildNumber)', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: gold)),
+              const SizedBox(height: 8),
+              Wrap(spacing: 8, runSpacing: 8, children: [
+                FilledButton(onPressed: busy ? null : () => _checkUpdate(c), child: const Text('فيه تحديث؟')),
+                if (u != null) FilledButton.tonal(onPressed: busy ? null : () => _install(c, u), child: Text('حمّل نسخة ${u.build}')),
+              ]),
+              if (prog != null) Padding(padding: const EdgeInsets.only(top: 8), child: LinearProgressIndicator(value: prog)),
+              if (upMsg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(upMsg, style: const TextStyle(fontSize: 13))),
+              if (u != null && upMsg.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('فيه تحديث جديد جاهز.', style: TextStyle(fontSize: 13))),
+            ]),
+          ));
+
   Widget build(BuildContext c) => ListView(padding: const EdgeInsets.all(14), children: [
+        _updateCard(c),
         const Text('مزامنة Supabase', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
         TextField(controller: url, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'Project URL', hintText: 'https://xxxx.supabase.co', border: OutlineInputBorder())),

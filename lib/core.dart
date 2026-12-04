@@ -33,15 +33,81 @@ class Db {
   static late Database d;
   static final changes = ValueNotifier<int>(0);
 
+  /// Bump when a migration is added. 0/1 = builds up to v20 (user_version was never set).
+  static const schemaVersion = 2;
+
   static Future<void> open() async {
     final dir = await getDatabasesPath();
     final path = p.join(dir, 'cafe.db');
+    var seeded = false;
     if (!File(path).existsSync()) {
       final data = await rootBundle.load('assets/cafe.db');
       await Directory(dir).create(recursive: true);
-      await File(path).writeAsBytes(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), flush: true);
+      if (data.lengthInBytes < 4096) {
+        // Public build: no seed. Create an EMPTY database from the schema (DDL only); the first-run screen downloads the data.
+        final ddl = await rootBundle.loadString('assets/schema.sql');
+        await createEmptyFromSchema(path, ddl);
+      } else {
+        await File(path).writeAsBytes(data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes), flush: true);
+      }
+      seeded = true;
     }
+    await openAt(path, freshSeed: seeded);
+  }
+
+  static Future<void> createEmptyFromSchema(String path, String ddl) async {
+    final tmp = await openDatabase(path);
+    try {
+      for (final st in ddl.split(RegExp(r';\s*\n'))) {
+        final x = st.replaceAll(RegExp(r'^--.*\n', multiLine: true), '').trim();
+        if (x.isNotEmpty) await tmp.execute(x);
+      }
+    } finally {
+      await tmp.close();
+    }
+  }
+
+  /// Put a row in the sync queue (for edits done with raw SQL).
+  static Future<void> queueRow(String table, Object? id) async {
+    await d.insert('sync_queue', {'tbl': table, 'row_id': '$id', 'op': 'upsert', 'created_at': ts(DateTime.now())});
+    changes.value++;
+  }
+
+  /// Copies the DB before a migration runs: checkpoints the WAL first so the single file holds everything.
+  /// Throws if the copy fails (never migrate without a backup).
+  static Future<String?> backupBeforeMigration(String path, {bool freshSeed = false}) async {
+    final f = File(path);
+    if (freshSeed || !f.existsSync() || f.lengthSync() < 4096) return null;
+    final tmp = await openDatabase(path);
+    int uv;
+    try {
+      uv = (await tmp.rawQuery('PRAGMA user_version')).first.values.first as int;
+      if (uv >= schemaVersion) return null;
+      await tmp.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
+    } finally {
+      await tmp.close();
+    }
+    final dir = Directory(p.join(p.dirname(path), 'backups'))..createSync(recursive: true);
+    final name = 'cafe_before_v${schemaVersion}_from_v${uv}_${DateTime.now().millisecondsSinceEpoch}.db';
+    final out = p.join(dir.path, name);
+    f.copySync(out);
+    if (File(out).lengthSync() != f.lengthSync()) throw 'فشل عمل نسخة احتياطية قبل التحديث، التحديث اتوقف عشان بياناتك تفضل سليمة.';
+    final all = dir.listSync().whereType<File>().where((x) => p.basename(x.path).startsWith('cafe_before_') && x.path.endsWith('.db')).toList()
+      ..sort((a, b) => a.statSync().modified.compareTo(b.statSync().modified));
+    while (all.length > 5) {
+      all.removeAt(0).deleteSync();
+    }
+    return out;
+  }
+
+  static Future<void> openAt(String path, {bool freshSeed = false}) async {
+    await backupBeforeMigration(path, freshSeed: freshSeed);
     d = await openDatabase(path);
+    await migrate(d);
+  }
+
+  /// Additive, non-destructive migrations only: CREATE IF NOT EXISTS and ADD COLUMN. Never DROP/DELETE/UPDATE existing data.
+  static Future<void> migrate(Database d) async {
     await d.execute('CREATE TABLE IF NOT EXISTS sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, row_id TEXT, op TEXT, created_at TEXT, done INTEGER DEFAULT 0)');
     await d.execute("CREATE TABLE IF NOT EXISTS app_kv (k TEXT PRIMARY KEY, v TEXT)");
     await d.execute('CREATE TABLE IF NOT EXISTS activity_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, module TEXT NOT NULL, action_key TEXT NOT NULL, title TEXT NOT NULL, description TEXT, entity_type TEXT, entity_id TEXT, user_id TEXT, username TEXT, business_date TEXT, extra_json TEXT, created_at TEXT NOT NULL)');
@@ -53,6 +119,8 @@ class Db {
         await d.execute(ddl);
       } catch (_) {}
     }
+    final uv = (await d.rawQuery('PRAGMA user_version')).first.values.first as int;
+    if (uv < schemaVersion) await d.execute('PRAGMA user_version = $schemaVersion');
   }
 
   static Future<List<Map<String, Object?>>> q(String sql, [List<Object?> a = const []]) => d.rawQuery(sql, a);

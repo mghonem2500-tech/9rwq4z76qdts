@@ -23,3 +23,13 @@ subprojects {
 tasks.register("clean", Delete) {
     delete rootProject.buildDir
 }
+
+allprojects {
+    tasks.configureEach { t ->
+        if (t.class.name.contains('KotlinCompile')) {
+            try {
+                t.kotlinOptions.freeCompilerArgs += ['-Xskip-metadata-version-check']
+            } catch (ignored) {}
+        }
+    }
+}
