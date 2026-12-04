@@ -15,6 +15,7 @@ import 'home.dart';
 import 'assistant.dart';
 import 'updater.dart';
 import 'firstrun.dart';
+import 'update_prompt.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,13 +29,9 @@ Future<void> main() async {
     runApp(MaterialApp(home: Scaffold(body: SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(16), child: SelectableText('فشل فتح قاعدة البيانات:\n$e\n$st', textDirection: TextDirection.ltr))))));
     return;
   }
-  if (await Db.kv('supabase_url') == null) {
-    await Db.setKv('supabase_url', 'https://vtzwhrijmtbjapfcezny.supabase.co');
-    // Public update builds carry no key (it is already stored on the installed app); private builds pass --dart-define=SUPABASE_KEY=...
-    const k = String.fromEnvironment('SUPABASE_KEY');
-    if (k.isNotEmpty) await Db.setKv('supabase_key', k);
-  }
+  await Sync.ensureDefaults();
   await Sync.loadAuth();
+  await Sync.loadUploadNote();
   Sync.start();
   Widget home = const LoginPage();
   try {
@@ -54,7 +51,7 @@ Future<void> main() async {
   } catch (_) {}
   await Prefs.load();
   runApp(CafeApp(home: home));
-  Updater.silentCheck();
+  Updater.silentCheck().then((_) => showUpdatePromptIfAvailable());
 }
 
 bool can(String key) {
@@ -175,11 +172,6 @@ class Sync {
         status.value = 'offline';
         return;
       }
-      if (!await _ensureToken()) {
-        lastError = 'محتاج تسجيل دخول لحساب الكافيه على Supabase';
-        status.value = 'error';
-        return;
-      }
       // Check the server is really reachable and the tables exist (never show "online" blindly).
       final t0 = await test();
       if (!t0.startsWith('OK')) {
@@ -187,8 +179,9 @@ class Sync {
         status.value = 'error';
         return;
       }
-      // The first full upload is NEVER automatic: it is an explicit, confirmed action
-      // in the sync settings page (it can be thousands of rows of real cafe data).
+      // First connect: upload the existing local data once, by itself (only if the server has no business data yet,
+      // so a second phone can never push old rows over newer server rows).
+      await _autoInitialUpload();
       for (var i = 0; i < 100 && pending.value > 0; i++) {
         status.value = 'syncing';
         await _push(conf);
@@ -213,93 +206,18 @@ class Sync {
 
   static DateTime? lastSync;
 
-  // ---------------- Supabase Auth (one cafe account, email + password) ----------------
-  static String? _token;
-  static String? _refresh;
-  static DateTime? _expiry;
+  // ---------------- Sync connection (key only, no sign-in) ----------------
+  // No account and no sign-in: the app talks to the server with the key only.
+  static const String? _token = null;
 
+  /// Drops any old test sign-in kept by earlier builds, so requests use the key only.
   static Future<void> loadAuth() async {
-    _token = await Db.kv('sb_access_token');
-    _refresh = await Db.kv('sb_refresh_token');
-    final exp = await Db.kv('sb_expiry');
-    _expiry = exp == null ? null : DateTime.tryParse(exp);
-  }
-
-  static Future<void> _saveAuth(Map<String, dynamic> j) async {
-    _token = '${j['access_token'] ?? ''}';
-    _refresh = '${j['refresh_token'] ?? ''}';
-    final secs = int.tryParse('${j['expires_in'] ?? 3600}') ?? 3600;
-    _expiry = DateTime.now().add(Duration(seconds: secs));
-    await Db.setKv('sb_access_token', _token ?? '');
-    await Db.setKv('sb_refresh_token', _refresh ?? '');
-    await Db.setKv('sb_expiry', _expiry!.toIso8601String());
-    final u = j['user'];
-    if (u is Map) await Db.setKv('sb_user_email', '${u['email'] ?? ''}');
-  }
-
-  static Future<void> signOut() async {
-    _token = null;
-    _refresh = null;
-    _expiry = null;
-    await Db.setKv('sb_access_token', '');
-    await Db.setKv('sb_refresh_token', '');
-    await Db.setKv('sb_expiry', '');
-    status.value = 'offline';
-  }
-
-  static Future<String> signedInEmail() async => await Db.kv('sb_user_email') ?? '';
-
-  /// Email + password sign in. Returns an Arabic message for the screen.
-  static Future<String> signIn(String email, String password) async {
-    final conf = await cfg();
-    if (conf == null) return 'حط رابط المشروع والمفتاح الأول';
-    if (!await hasNet()) return 'مفيش إنترنت';
-    final r = await _req('POST', '${conf.$1}/auth/v1/token?grant_type=password', conf.$2,
-        {'email': email.trim(), 'password': password},
-        {'Authorization': 'Bearer ${conf.$2}'});
-    final code = r['code'] as int;
-    final body = '${r['body']}';
-    if (code >= 300) {
-      if (body.contains('Invalid login credentials')) return 'الإيميل أو الباسورد غلط';
-      if (body.contains('Email not confirmed')) return 'الإيميل مش متأكد. افتح رسالة التأكيد الأول';
-      return 'فشل تسجيل الدخول ($code): ${body.length > 140 ? body.substring(0, 140) : body}';
+    for (final k in ['sb_access_token', 'sb_refresh_token', 'sb_expiry', 'sb_user_email']) {
+      await Db.setKv(k, '');
     }
-    final j = jsonDecode(body) as Map<String, dynamic>;
-    await _saveAuth(j);
-    return 'تمام، دخلت كـ ${await signedInEmail()}';
   }
 
-  /// Creates the account (email confirmation may be required by the project settings).
-  static Future<String> signUp(String email, String password) async {
-    final conf = await cfg();
-    if (conf == null) return 'حط رابط المشروع والمفتاح الأول';
-    if (!await hasNet()) return 'مفيش إنترنت';
-    final r = await _req('POST', '${conf.$1}/auth/v1/signup', conf.$2,
-        {'email': email.trim(), 'password': password},
-        {'Authorization': 'Bearer ${conf.$2}'});
-    final code = r['code'] as int;
-    final body = '${r['body']}';
-    if (code >= 300) return 'مش قادر أعمل الحساب ($code): ${body.length > 140 ? body.substring(0, 140) : body}';
-    if (body.contains('"access_token"')) {
-      await _saveAuth(jsonDecode(body) as Map<String, dynamic>);
-      return 'اتعمل الحساب ودخلت علطول';
-    }
-    return 'اتعمل الحساب. افتح رسالة التأكيد في الإيميل وبعدها سجل دخول';
-  }
-
-  static Future<bool> _ensureToken() async {
-    if (_token == null || _token!.isEmpty) await loadAuth();
-    if (_token != null && _token!.isNotEmpty && (_expiry == null || DateTime.now().isBefore(_expiry!.subtract(const Duration(seconds: 60))))) {
-      return true;
-    }
-    final conf = await cfg();
-    if (conf == null || _refresh == null || _refresh!.isEmpty) return _token?.isNotEmpty ?? false;
-    final r = await _req('POST', '${conf.$1}/auth/v1/token?grant_type=refresh_token', conf.$2,
-        {'refresh_token': _refresh}, {'Authorization': 'Bearer ${conf.$2}'});
-    if ((r['code'] as int) >= 300) return false;
-    await _saveAuth(jsonDecode('${r['body']}') as Map<String, dynamic>);
-    return true;
-  }
+  static Future<bool> _ensureToken() async => true;
 
   static Future<void> _push((String, String) conf) async {
     final rows = await Db.q('SELECT * FROM sync_queue WHERE done=0 ORDER BY id LIMIT 400');
@@ -395,11 +313,57 @@ class Sync {
     return out;
   }
 
+  static final uploadNote = ValueNotifier<String>('');
+
+  static Future<void> loadUploadNote() async {
+    final n = await Db.kv('initial_upload_rows');
+    final st = await Db.kv('initial_upload_done') ?? '';
+    if (st == '1' && n != null && n.isNotEmpty) uploadNote.value = 'اترفع $n صف';
+    if (st == 'server_had_data') uploadNote.value = 'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
+  }
+
+  static Future<void> _autoInitialUpload() async {
+    if ((await Db.kv('initial_upload_done') ?? '').isNotEmpty) return;
+    final prev = await uploadPreview();
+    final total = prev.values.fold<int>(0, (a, b) => a + b);
+    if (total == 0) {
+      await Db.setKv('initial_upload_done', 'empty');
+      return;
+    }
+    final remote = await remoteCounts();
+    final remoteBusiness = ['items', 'sales', 'inventory', 'orders'].fold<int>(0, (a, t) => a + (remote[t] ?? 0));
+    if (remoteBusiness > 0) {
+      await Db.setKv('initial_upload_done', 'server_had_data');
+      uploadNote.value = 'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
+      return;
+    }
+    await queueAll(run_: false);
+    await Db.setKv('initial_upload_rows', '$total');
+    await Db.setKv('initial_upload_done', '1');
+    uploadNote.value = 'اترفع $total صف';
+  }
+
+  /// Plain Arabic for the last sync error (never a raw server message on the main line).
+  static String plainError() {
+    final e = lastError;
+    if (e.contains('42501') || e.contains('401') || e.contains('403')) return 'السيرفر لسه مش جاهز لاستقبال البيانات (محتاج ملف الـ SQL الجديد)';
+    if (e.contains('PGRST205') || e.contains('404')) return 'جداول السيرفر لسه ناقصة (محتاج ملف الـ SQL)';
+    if (e.isEmpty) return 'بيحاول يتصل...';
+    return 'في مشكلة في المزامنة، هيحاول تاني لوحده';
+  }
+
+  /// Fills the server address and key when missing (public build gets them at build time, not from source).
+  static Future<void> ensureDefaults() async {
+    const defUrl = 'https://vtzwhrijmtbjapfcezny.supabase.co';
+    const defKey = String.fromEnvironment('SUPABASE_KEY');
+    if ((await Db.kv('supabase_url') ?? '').isEmpty) await Db.setKv('supabase_url', defUrl);
+    if ((await Db.kv('supabase_key') ?? '').isEmpty && defKey.isNotEmpty) await Db.setKv('supabase_key', defKey);
+  }
+
   /// Exact number of rows on the server per table (for the first-download preview). Paged by primary key only.
   static Future<Map<String, int>> remoteCounts() async {
     final conf = await cfg();
     if (conf == null) throw 'حط رابط المشروع والمفتاح الأول';
-    if (!await _ensureToken()) throw 'سجّل دخول الأول';
     final out = <String, int>{};
     for (final t in syncTables) {
       final pk = pkOf[t] ?? 'id';
@@ -439,10 +403,10 @@ class Sync {
     final conf = await cfg();
     if (conf == null) return 'حط رابط المشروع والمفتاح الأول';
     try {
-      if (!await _ensureToken()) return 'سجّل دخول الأول';
       await _pull(conf);
       await Db.d.rawUpdate('UPDATE sync_queue SET done=1');
       await Db.setKv('initial_download_done', ts(DateTime.now()));
+      await Db.setKv('initial_upload_done', 'downloaded');
       await refreshPending();
       return null;
     } catch (e) {
@@ -889,21 +853,16 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   final url = TextEditingController(), key = TextEditingController();
-  final email = TextEditingController(), pass = TextEditingController();
-  String who = '';
   bool busy = false;
   @override
   void initState() {
     super.initState();
     Db.kv('supabase_url').then((v) => url.text = v ?? '');
     Db.kv('supabase_key').then((v) => key.text = v ?? '');
-    () async {
-      who = await Sync.signedInEmail();
-      if (mounted) setState(() {});
-    }();
   }
 
   @override
+  bool adv = false;
   double? prog;
   String upMsg = '';
   Future<void> _checkUpdate(BuildContext c) async {
@@ -964,72 +923,58 @@ class _SettingsPageState extends State<SettingsPage> {
         _updateCard(c),
         const Text('مزامنة Supabase', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
-        TextField(controller: url, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'Project URL', hintText: 'https://xxxx.supabase.co', border: OutlineInputBorder())),
-        const SizedBox(height: 10),
-        TextField(controller: key, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'anon public key', border: OutlineInputBorder())),
-        const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(color: const Color(0x14FFFFFF), borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0x33D4AF37))),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(who.isEmpty ? 'مش مسجل دخول' : 'مسجل دخول: $who', style: TextStyle(color: who.isEmpty ? Colors.white70 : gold, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
-            TextField(controller: email, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'إيميل حساب الكافيه', hintText: 'cafe@example.com')),
-            const SizedBox(height: 8),
-            TextField(controller: pass, obscureText: true, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'الباسورد')),
-            const SizedBox(height: 8),
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              FilledButton(
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          setState(() => busy = true);
-                          final m = await Sync.signIn(email.text, pass.text);
-                          who = await Sync.signedInEmail();
-                          if (c.mounted) toast(c, m, ok: who.isNotEmpty);
-                          if (c.mounted) setState(() => busy = false);
-                        },
-                  child: const Text('تسجيل الدخول')),
-              OutlinedButton(
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          setState(() => busy = true);
-                          final m = await Sync.signUp(email.text, pass.text);
-                          who = await Sync.signedInEmail();
-                          if (c.mounted) toast(c, m);
-                          if (c.mounted) setState(() => busy = false);
-                        },
-                  child: const Text('إنشاء الحساب')),
-              if (who.isNotEmpty)
-                TextButton(
-                    onPressed: () async {
-                      await Sync.signOut();
-                      who = '';
-                      if (c.mounted) setState(() {});
-                    },
-                    child: const Text('خروج')),
-            ]),
-          ]),
+        Align(alignment: AlignmentDirectional.centerStart, child: TextButton(onPressed: () => setState(() => adv = !adv), child: Text(adv ? 'إخفاء الإعدادات المتقدمة' : 'إعدادات متقدمة'))),
+        if (adv) ...[
+          TextField(controller: url, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'Project URL', hintText: 'https://xxxx.supabase.co', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+          TextField(controller: key, textDirection: TextDirection.ltr, decoration: const InputDecoration(labelText: 'anon public key', border: OutlineInputBorder())),
+          const SizedBox(height: 10),
+        ],
+        ValueListenableBuilder<String>(
+          valueListenable: Sync.status,
+          builder: (_, s, __) => ValueListenableBuilder<int>(
+            valueListenable: Sync.pending,
+            builder: (_, pend, __) {
+              final ok = s == 'online';
+              final txt = ok
+                  ? 'متصل ومتزامن'
+                  : s == 'syncing'
+                      ? 'بيتزامن... (فاضل $pend)'
+                      : s == 'offline'
+                          ? 'مفيش إنترنت دلوقتي، هيكمل لوحده لما يرجع'
+                          : s == 'nosetup'
+                              ? 'الاتصال لسه مش متظبط'
+                              : Sync.plainError();
+              return Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(color: const Color(0x14FFFFFF), borderRadius: BorderRadius.circular(14), border: Border.all(color: ok ? Colors.greenAccent : const Color(0x33D4AF37))),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(txt, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: ok ? Colors.greenAccent : gold)),
+                  const SizedBox(height: 6),
+                  ValueListenableBuilder<String>(valueListenable: Sync.uploadNote, builder: (_, n, __) => n.isEmpty ? const SizedBox() : Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(n, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold)))),
+                  Text('بيانات مستنية الرفع: $pend', style: const TextStyle(fontSize: 12.5, color: Colors.white70)),
+                  const SizedBox(height: 8),
+                  FilledButton.tonal(onPressed: () => Sync.run(force: true), child: const Text('زامن دلوقتي')),
+                ]),
+              );
+            },
+          ),
         ),
         const SizedBox(height: 10),
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(color: const Color(0x0FFFFFFF), borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0x33FFFFFF))),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: const [
-            Text('الخطوات بالترتيب', style: TextStyle(fontWeight: FontWeight.bold, color: gold)),
+            Text('إزاي بتشتغل', style: TextStyle(fontWeight: FontWeight.bold, color: gold)),
             SizedBox(height: 6),
-            Text('١. حط رابط المشروع ومفتاح anon فوق واضغط حفظ.', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('٢. اعمل حساب تجربة: اكتب إيميل وباسورد واضغط "إنشاء الحساب" (أكّد الإيميل لو طلب منك).', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('٣. سجّل دخول بالحساب التجريبي.', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('٤. اضغط "رفع كل البيانات القديمة" ووافق على العدد اللي هيظهر.', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('٥. افتح Supabase > Table Editor واتأكد إن الصفوف وصلت.', style: TextStyle(fontSize: 12.5, height: 1.5)),
-            Text('٦. بعد كده اعمل حساب الكافيه الحقيقي، سجّل دخول بيه، وارفع البيانات الحقيقية.', style: TextStyle(fontSize: 12.5, height: 1.5)),
+            Text('التطبيق بيتصل لوحده من غير أي تسجيل، وأي تعديل بيترفع تلقائي.', style: TextStyle(fontSize: 12.5, height: 1.5)),
+            Text('على التليفون اللي فيه البيانات القديمة: اضغط "رفع كل البيانات القديمة" مرة واحدة ووافق على العدد.', style: TextStyle(fontSize: 12.5, height: 1.5)),
+            Text('على أي تليفون جديد: بيحمّل البيانات أول ما تفتحه، بعد ما توافق على العدد.', style: TextStyle(fontSize: 12.5, height: 1.5)),
           ]),
         ),
         const SizedBox(height: 10),
         Wrap(spacing: 8, runSpacing: 8, children: [
-          FilledButton(
+          if (adv) FilledButton(
               onPressed: () async {
                 await Db.setKv('supabase_url', url.text.trim());
                 await Db.setKv('supabase_key', key.text.trim());
@@ -1037,7 +982,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 Sync.run();
               },
               child: const Text('حفظ')),
-          FilledButton.tonal(
+          if (adv) FilledButton.tonal(
               onPressed: () async {
                 if (c.mounted) toast(c, 'بيختبر الاتصال...');
                 final r = await Sync.test();

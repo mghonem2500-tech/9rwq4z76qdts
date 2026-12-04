@@ -27,13 +27,7 @@ void main() {
       final t = req.uri.pathSegments.last;
       final body = await utf8.decoder.bind(req).join();
       expect(req.headers.value('apikey'), 'sb_x');
-      if (req.uri.path.contains('/auth/v1/')) {
-        // Supabase Auth: hand out a session, the app must then use it as a Bearer token.
-        req.response.write(jsonEncode({'access_token': 'tok123', 'refresh_token': 'ref123', 'expires_in': 3600, 'user': {'email': 'test@cafe.local'}}));
-        await req.response.close();
-        return;
-      }
-      expect(req.headers.value('authorization'), 'Bearer tok123', reason: 'RLS needs the signed-in token, not the anon key');
+      expect(req.headers.value('authorization'), isNull, reason: 'no sign-in: the key only');
       store.putIfAbsent(t, () => {});
       if (req.method == 'POST') {
         for (final r in jsonDecode(body) as List) {
@@ -47,22 +41,16 @@ void main() {
     });
     await Db.setKv('supabase_url', 'http://127.0.0.1:${srv.port}');
     await Db.setKv('supabase_key', 'sb_x');
-    final login = await Sync.signIn('test@cafe.local', 'pw123456');
-    expect(login, contains('تمام'), reason: login);
-    expect(await Sync.signedInEmail(), 'test@cafe.local');
     expect(await Sync.test(), startsWith('OK'));
     final before = (await Db.q('SELECT COUNT(*) n FROM items')).first['n'];
-    // A plain sync run must NOT upload the whole imported dataset by itself.
+    // First successful connect on an empty server uploads the existing local data by itself.
     await Sync.run(force: true);
     expect(Sync.status.value, 'online', reason: Sync.lastError);
-    expect(store['items'] ?? const {}, isEmpty, reason: 'first upload must be explicit');
-    expect(await Db.kv('initial_upload_done'), isNot('1'));
-    // The preview tells him what it would cost, and the explicit action is what uploads.
+    expect(store['items']!.length, before, reason: 'auto first upload');
+    expect(await Db.kv('initial_upload_done'), '1');
+    expect(Sync.uploadNote.value, startsWith('اترفع'));
     final prev = await Sync.uploadPreview();
     expect(prev['items'], before);
-    await Sync.queueAll(run_: false);
-    await Sync.run(force: true);
-    expect(store['items']!.length, before);
     // remote-only row gets pulled
     store['items']!['remote1'] = {'id': 'remote1', 'name': 'من السحابة', 'price': 5};
     await Sync.run(force: true);
