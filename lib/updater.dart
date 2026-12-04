@@ -7,7 +7,10 @@ import 'package:path_provider/path_provider.dart';
 import 'core.dart';
 
 /// Must match the number after "+" in pubspec.yaml (a test checks this).
-const int kBuildNumber = 24;
+const int kBuildNumber = 25;
+
+/// What is shown and compared: the build number Android reports for the installed package (set at startup).
+int currentBuild = kBuildNumber;
 
 /// GitHub "owner/repo" that publishes releases. Can be overridden from app_kv key `update_repo`.
 const String kUpdateRepo = String.fromEnvironment('UPDATE_REPO', defaultValue: '');
@@ -68,7 +71,7 @@ class Updater {
       final body = await res.transform(utf8.decoder).join();
       if (res.statusCode == 404) return const UpdateResult(error: 'مفيش إصدار منشور لسه على صفحة التحديثات.');
       if (res.statusCode != 200) return UpdateResult(error: 'تعذر فحص التحديثات (كود ${res.statusCode}). جرب بعد شوية.');
-      final u = parseRelease(jsonDecode(body) as Map<String, dynamic>, kBuildNumber);
+      final u = parseRelease(jsonDecode(body) as Map<String, dynamic>, currentBuild);
       return UpdateResult(update: u);
     } on SocketException {
       return const UpdateResult(error: 'مفيش اتصال بالإنترنت.');

@@ -14,11 +14,14 @@ import 'pages3.dart';
 import 'home.dart';
 import 'assistant.dart';
 import 'updater.dart';
+import 'native.dart';
 import 'firstrun.dart';
 import 'update_prompt.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // The real installed build number comes from Android itself; the constant is only a fallback.
+  currentBuild = await Native.versionCode() ?? kBuildNumber;
   ErrorWidget.builder = (d) => Container(
       color: const Color(0xFF3B0A0A),
       padding: const EdgeInsets.all(8),
@@ -72,6 +75,37 @@ class Sync {
   static Timer? _t;
   static bool _busy = false;
   static bool _pulling = false;
+  static bool fg = true;
+
+  /// Keeps the app alive in the background while there is data to upload (notification "جاري المزامنة").
+  /// A service can only be started while the app is visible. If it cannot start, sync just works as before.
+  static Future<void> _service() async {
+    try {
+      final need = pending.value > 0 && status.value != 'error' && status.value != 'nosetup';
+      if (!need) {
+        await Native.stopSync();
+        return;
+      }
+      if (Native.serviceOn || !fg) return;
+      if (pending.value > 300 && !await Native.notifGranted() && (await Db.kv('notif_asked')) != '1') {
+        await Db.setKv('notif_asked', '1');
+        final c = navKey.currentContext;
+        if (c != null && c.mounted) {
+          await showDialog<void>(
+              context: c,
+              builder: (_) => Directionality(
+                  textDirection: TextDirection.rtl,
+                  child: AlertDialog(
+                    title: const Text('السماح بالإشعارات'),
+                    content: const Text('عشان الرفع الكبير يكمل وانت في تطبيق تاني، الكاشير بيظهر إشعار صغير «جاري المزامنة» وبيختفي أول ما يخلص. اضغط «تمام» وبعدين «سماح».'),
+                    actions: [TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('تمام'))],
+                  )));
+          await Native.askNotif();
+        }
+      }
+      await Native.startSync('جاري مزامنة ${pending.value} عملية');
+    } catch (_) {}
+  }
   static const pkOf = {'shifts': 'shift_id', 'admin_received_days': 'business_date'};
   static const syncTables = [
     'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
@@ -197,6 +231,7 @@ class Sync {
     _again = false;
     try {
       await refreshPending();
+      _service();
       final conf = await cfg();
       if (conf == null) {
         status.value = 'nosetup';
@@ -257,6 +292,7 @@ class Sync {
       status.value = net ? 'syncing' : 'error';
     } finally {
       _busy = false;
+      _service();
       if (_again && status.value != 'error') kick();
     }
   }
@@ -524,6 +560,7 @@ class Sync {
 class _Life with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState s) {
+    Sync.fg = s == AppLifecycleState.resumed;
     if (s == AppLifecycleState.resumed) {
       Sync.kick();
     }
@@ -973,7 +1010,7 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     final r = await Updater.check();
     Updater.available.value = r.update;
-    upMsg = r.error ?? (r.update == null ? 'أنت على آخر نسخة (رقم $kBuildNumber).' : 'فيه تحديث جديد: نسخة ${r.update!.build}');
+    upMsg = r.error ?? (r.update == null ? 'أنت على آخر نسخة (رقم $currentBuild).' : 'فيه تحديث جديد: نسخة ${r.update!.build}');
     if (mounted) setState(() => busy = false);
   }
 
@@ -1008,7 +1045,7 @@ class _SettingsPageState extends State<SettingsPage> {
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(color: const Color(0x14FFFFFF), borderRadius: BorderRadius.circular(14), border: Border.all(color: const Color(0x33D4AF37))),
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('تحديث التطبيق (النسخة الحالية $kBuildNumber)', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: gold)),
+              Text('تحديث التطبيق (النسخة الحالية $currentBuild)', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: gold)),
               const SizedBox(height: 8),
               Wrap(spacing: 8, runSpacing: 8, children: [
                 FilledButton(onPressed: busy ? null : () => _checkUpdate(c), child: const Text('فيه تحديث؟')),
