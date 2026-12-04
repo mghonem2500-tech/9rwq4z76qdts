@@ -1,0 +1,23 @@
+name: assemble
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble source
+        run: |
+          cat _chunks/q_* | base64 -d > /tmp/src.tgz
+          echo "71f6162df4d78dfe8553b3cdc9981e15af9ce445647b441ef9effbb1500bed5b  /tmp/src.tgz" | sha256sum -c -
+          git rm -rq .
+          git checkout HEAD -- .github
+          rm -rf _chunks
+          tar xzf /tmp/src.tgz --strip-components=1
+          rm -rf .idea .flutter-plugins .flutter-plugins-dependencies
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -qm "Update app source to v21"
+          git push
