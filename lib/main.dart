@@ -71,6 +71,7 @@ class Sync {
   static String lastError = '';
   static Timer? _t;
   static bool _busy = false;
+  static bool _pulling = false;
   static const pkOf = {'shifts': 'shift_id', 'admin_received_days': 'business_date'};
   static const syncTables = [
     'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
@@ -81,23 +82,52 @@ class Sync {
   /// Added after the first server setup: if the server table is missing these are skipped instead of failing the whole sync.
   static const optionalTables = {'users', 'settings'};
 
+  static Timer? _debounce;
+  static bool _again = false;
+  static int _tick = 0;
+  static bool _started = false;
+
+  /// Push soon after a write: a burst of writes (every 1.5 s) makes ONE push.
+  static void kick() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 1500), () => run());
+  }
+
   static void start() {
-    _t?.cancel();
-    _t = Timer.periodic(const Duration(seconds: 30), (_) => run());
+    if (_started) return;
+    _started = true;
+    WidgetsBinding.instance.addObserver(_Life());
+    // Every write (Db.changes) schedules a push. Changes made by the sync's own pull are ignored.
     Db.changes.addListener(() {
-      if (DateTime.now().difference(_bump).inSeconds < 5) return;
-      Future.delayed(const Duration(seconds: 2), run);
+      if (_pulling) return;
+      kick();
+    });
+    // Safety net / reconnect: every 10 s. Pending work and not stuck -> push (this is what resumes after the internet returns,
+    // offline runs cost one quick DNS check). A stuck table or an idle queue is only touched every 60 s.
+    _t?.cancel();
+    _t = Timer.periodic(const Duration(seconds: 10), (_) {
+      _tick++;
+      final stuck = status.value == 'error';
+      if (pending.value > 0 && !stuck) {
+        run();
+      } else if (_tick % 6 == 0) {
+        run();
+      }
     });
     run();
   }
 
+  /// Checks the internet. Right after the app comes back from the background Android may need a second to restore the network,
+  /// so a failed lookup is retried before we call it "no internet".
   static Future<bool> hasNet() async {
-    try {
-      final r = await InternetAddress.lookup('example.com').timeout(const Duration(seconds: 4));
-      return r.isNotEmpty;
-    } catch (_) {
-      return false;
+    for (var i = 0; i < 3; i++) {
+      try {
+        final r = await InternetAddress.lookup('example.com').timeout(const Duration(seconds: 4));
+        if (r.isNotEmpty) return true;
+      } catch (_) {}
+      if (i < 2) await Future.delayed(const Duration(milliseconds: 1500));
     }
+    return false;
   }
 
   static Future<(String, String)?> cfg() async {
@@ -159,8 +189,12 @@ class Sync {
   static DateTime? _lastPull;
   static DateTime _bump = DateTime(2000);
   static Future<void> run({bool force = false}) async {
-    if (_busy) return;
+    if (_busy) {
+      _again = true; // a write landed during a push: go once more right after
+      return;
+    }
     _busy = true;
+    _again = false;
     try {
       await refreshPending();
       final conf = await cfg();
@@ -192,13 +226,23 @@ class Sync {
         madeProgress = true;
       }
       if (force || _lastPull == null || DateTime.now().difference(_lastPull!).inMinutes >= 3) {
-        await _pull(conf);
+        _pulling = true;
+        try {
+          await _pull(conf);
+        } finally {
+          _pulling = false;
+        }
         _lastPull = DateTime.now();
       }
       await Db.d.rawDelete('DELETE FROM sync_queue WHERE done=1');
       await refreshPending();
       lastSync = DateTime.now();
-      if (failedTables.isNotEmpty) {
+      final transient = {'الاتصال ضعيف', 'السيرفر مشغول'};
+      if (failedTables.isNotEmpty && failedTables.values.every(transient.contains)) {
+        // Network hiccup (e.g. Android paused the app): not a real error, not "no internet". Retry on the next tick.
+        failedTables.clear();
+        status.value = 'syncing';
+      } else if (failedTables.isNotEmpty) {
         status.value = 'error';
       } else {
         lastError = '';
@@ -208,9 +252,12 @@ class Sync {
       }
     } catch (e) {
       lastError = '$e';
-      status.value = 'error';
+      final s = '$e';
+      final net = e is SocketException || e is TimeoutException || e is HandshakeException || e is HttpException || s.contains('Connection') || s.contains('Socket');
+      status.value = net ? 'syncing' : 'error';
     } finally {
       _busy = false;
+      if (_again && status.value != 'error') kick();
     }
   }
 
@@ -470,6 +517,16 @@ class Sync {
     await refreshPending();
     if (run_) run();
     return n;
+  }
+}
+
+/// Back from the background (e.g. after WhatsApp): sync again right away, no tap needed.
+class _Life with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState s) {
+    if (s == AppLifecycleState.resumed) {
+      Sync.kick();
+    }
   }
 }
 

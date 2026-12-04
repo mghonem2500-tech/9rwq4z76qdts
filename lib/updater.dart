@@ -7,7 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'core.dart';
 
 /// Must match the number after "+" in pubspec.yaml (a test checks this).
-const int kBuildNumber = 23;
+const int kBuildNumber = 24;
 
 /// GitHub "owner/repo" that publishes releases. Can be overridden from app_kv key `update_repo`.
 const String kUpdateRepo = String.fromEnvironment('UPDATE_REPO', defaultValue: '');
