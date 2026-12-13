@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cafe-cashier-1-0-1
+  group: cafe-cashier-1-0-2
   cancel-in-progress: false
 
 jobs:
@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Apply the pending source patch
-        run: base64 -d cafe-sync-v101.patch.gz.b64 | gzip -d | git apply --verbose
+        run: base64 -d cafe-sync-v102.patch.gz.b64 | gzip -d | git apply --verbose
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -55,19 +55,138 @@ jobs:
           flutter pub get
           flutter test test/incremental_sync_test.dart test/firstrun_test.dart
           flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
-          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000001_public.apk
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000002_public.apk
 
       - name: Upload the candidate APK for smoke testing
         uses: actions/upload-artifact@v4
         with:
-          name: cafe-cashier-1.0.1-candidate
-          path: cafe_cashier_update_v1000001_public.apk
+          name: cafe-cashier-1.0.2-candidate
+          path: cafe_cashier_update_v1000002_public.apk
           if-no-files-found: error
 
       - name: Stage the manual pre-release (do not publish before smoke test)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.1 cafe_cashier_update_v1000001_public.apk \
-            --target "$GITHUB_SHA" --title 'v1.0.1' --notes 'Incremental sync, clean-install setup, and faster shift open and close. Manual test release.' \
+          gh release create v1.0.2 cafe_cashier_update_v1000002_public.apk \
+            --target "$GITHUB_SHA" --title 'v1.0.2' --notes 'First-download progress shows rows loaded, rows remaining, and the active table.' \
             --draft --prerelease --latest=false
+
+  android:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Download the exact signed release candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cafe-cashier-1.0.2-candidate
+      - name: Verify signed bytes and prepare Android emulator
+        run: |
+          apksigner=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -Vr | head -n 1)
+          "$apksigner" verify --print-certs cafe_cashier_update_v1000002_public.apk | grep -F '3868e954aba0b2650a1e45240cfa4f08fb9f81f6e0ba36900100d22534f7eb88'
+          sha256sum cafe_cashier_update_v1000002_public.apk
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=$(find -L "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -Vr | head -n 1)
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$SDK_ROOT" 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/cafe-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "${sdkmanager%/*}/avdmanager" create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2 -p "$ANDROID_AVD_HOME/cafe-smoke.avd"
+          if [[ ! -f "$ANDROID_AVD_HOME/cafe-smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/cafe-smoke.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/cafe-smoke.ini"
+          fi
+          test -s "$ANDROID_AVD_HOME/cafe-smoke.avd/config.ini"
+          printf 'ANDROID_AVD_HOME=%s\n' "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$SDK_ROOT/platform-tools" "$SDK_ROOT/emulator" >> "$GITHUB_PATH"
+      - name: Fresh install and read-only first download on Android
+        shell: bash
+        run: |
+          mkdir -p evidence
+          emulator -list-avds | grep -Fx cafe-smoke
+          adb start-server
+          emulator -avd cafe-smoke -accel on -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics -ports 5554,5555 > /tmp/cafe-emulator.log 2>&1 &
+          emu=$!
+          trap 'adb emu kill || kill "$emu" || true' EXIT
+          for i in $(seq 1 90); do
+            if [[ "$(timeout 3 adb shell getprop sys.boot_completed 2>/tmp/cafe-adb.log | tr -d '\r')" == 1 ]]; then break; fi
+            kill -0 "$emu" || { tail -n 30 /tmp/cafe-emulator.log; exit 1; }
+            sleep 2
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+          if adb shell pm path com.cafe.cafe_cashier | grep -q '^package:'; then exit 1; fi
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb install cafe_cashier_update_v1000002_public.apk
+          adb shell input keyevent 82
+          adb shell am start -n com.cafe.cafe_cashier/.MainActivity
+          python3 - <<'PY'
+          import re, subprocess as sp, time, xml.etree.ElementTree as ET
+          def adb(*args,timeout=15):
+              return sp.check_output(['adb',*args],timeout=timeout,stderr=sp.DEVNULL)
+          def capture(name):
+              with open('evidence/'+name+'.png','wb') as f: f.write(adb('exec-out','screencap','-p'))
+          def node_if(predicate, stage, deadline):
+              end=time.monotonic()+deadline
+              while time.monotonic()<end:
+                  try:
+                      adb('shell','rm','-f','/sdcard/cafe-smoke.xml')
+                      adb('shell','uiautomator','dump','/sdcard/cafe-smoke.xml',timeout=8)
+                      root=ET.fromstring(adb('exec-out','cat','/sdcard/cafe-smoke.xml'))
+                      for n in root.iter('node'):
+                          text=n.get('text') or n.get('content-desc') or ''
+                          if 'فشل' in text or 'مش متظبط' in text or 'مفيش إنترنت' in text:
+                              capture('smoke-error')
+                              raise SystemExit('App displayed a first-run error in '+stage)
+                          if predicate(text.strip()): return n
+                  except (sp.TimeoutExpired, sp.CalledProcessError, ET.ParseError): pass
+                  time.sleep(1)
+              capture('smoke-timeout')
+              raise SystemExit('Timed out waiting for '+stage)
+          def tap(n):
+              x,y,xx,yy=map(int,re.findall(r'\d+',n.get('bounds','')))
+              adb('shell','input','tap',str((x+xx)//2),str((y+yy)//2))
+          capture('initial-launch')
+          n=node_if(lambda t:'تحميل بيانات الكافيه' in t,'fresh install download button',45)
+          capture('first-run'); tap(n)
+          n=node_if(lambda t:t in ('حمّل','حمل'),'server row-count confirmation',120)
+          tap(n)
+          def committed(t):
+              m=re.search(r'اتحمّل (\d+) من (\d+) صف',t)
+              return m and 0 < int(m.group(1)) < int(m.group(2))
+          node_if(committed,'running committed-row counter',100)
+          capture('rows-in-progress')
+          windows=adb('shell','dumpsys','window','windows').decode(errors='replace')
+          match=re.search(r'Window #\d+ Window\{[^\n]*com\.cafe\.cafe_cashier[^\n]*\n(.*?)(?=\n  Window #|\Z)',windows,re.S)
+          if not match or 'KEEP_SCREEN_ON' not in match.group(1): raise SystemExit('Screen-on flag missing during download')
+          adb('shell','am','force-stop','com.cafe.cafe_cashier'); time.sleep(1)
+          adb('shell','am','start','-n','com.cafe.cafe_cashier/.MainActivity')
+          tap(node_if(lambda t:'تحميل بيانات الكافيه' in t,'retry screen after interrupted pull',55))
+          tap(node_if(lambda t:t in ('حمّل','حمل'),'recount after restart',120))
+          node_if(committed,'nonzero resumed row count',100)
+          node_if(lambda t:'اكتمل التحميل' in t,'completion before login',200)
+          capture('download-finished')
+          node_if(lambda t:t=='دخول','login after all rows were stored',35)
+          capture('login-after-sync')
+          windows=adb('shell','dumpsys','window','windows').decode(errors='replace')
+          match=re.search(r'Window #\d+ Window\{[^\n]*com\.cafe\.cafe_cashier[^\n]*\n(.*?)(?=\n  Window #|\Z)',windows,re.S)
+          if not match or 'KEEP_SCREEN_ON' not in match.group(1): raise SystemExit('Screen-on flag missing with app foregrounded after sync')
+          adb('shell','settings','put','system','screen_off_timeout','5000')
+          adb('shell','input','keyevent','KEYCODE_HOME'); time.sleep(8)
+          windows=adb('shell','dumpsys','window','windows').decode(errors='replace')
+          match=re.search(r'Window #\d+ Window\{[^\n]*com\.cafe\.cafe_cashier[^\n]*\n(.*?)(?=\n  Window #|\Z)',windows,re.S)
+          if match and 'KEEP_SCREEN_ON' in match.group(1): raise SystemExit('App retained screen-on flag in the background')
+          power=adb('shell','dumpsys','power').decode(errors='replace')
+          if not re.search(r'mWakefulness=(Dozing|Asleep)',power): raise SystemExit('Emulator display did not idle after minimising the app')
+          print('PASS: clean signed install opened with no configuration, reached the server, completed confirmed download, and reached login.')
+          PY
+      - name: Save the UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-v102-smoke-evidence
+          path: evidence/*.png
+          if-no-files-found: ignore
