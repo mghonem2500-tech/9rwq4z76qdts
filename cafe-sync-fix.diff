@@ -1,0 +1,790 @@
+diff --git a/.gitignore b/.gitignore
+index 79c113f..1cec185 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -43,3 +43,8 @@ app.*.map.json
+ /android/app/debug
+ /android/app/profile
+ /android/app/release
++
++# Release signing: never commit the keystore or its passwords
++android/key.properties
++*.jks
++*.keystore
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 2323801..45aa376 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -5,6 +5,12 @@ plugins {
+     id "dev.flutter.flutter-gradle-plugin"
+ }
+ 
++def keystoreProperties = new Properties()
++def keystorePropertiesFile = rootProject.file("key.properties")
++if (keystorePropertiesFile.exists()) {
++    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
++}
++
+ android {
+     namespace = "com.cafe.cafe_cashier"
+     compileSdk = 36
+@@ -30,11 +36,22 @@ android {
+         versionName = flutter.versionName
+     }
+ 
++    signingConfigs {
++        release {
++            if (keystorePropertiesFile.exists()) {
++                keyAlias = keystoreProperties['keyAlias']
++                keyPassword = keystoreProperties['keyPassword']
++                storeFile = file(keystoreProperties['storeFile'])
++                storePassword = keystoreProperties['storePassword']
++            }
++        }
++    }
++
+     buildTypes {
+         release {
+-            // TODO: Add your own signing config for the release build.
+-            // Signing with the debug keys for now, so `flutter run --release` works.
+-            signingConfig = signingConfigs.debug
++            // The permanent release key lives OUTSIDE this repo (android/key.properties, git-ignored).
++            // Falling back to the debug key here would silently produce an uninstallable update, so fail loudly instead.
++            signingConfig = signingConfigs.release
+         }
+     }
+ }
+diff --git a/lib/core.dart b/lib/core.dart
+index bcfc82a..f2c9de3 100644
+--- a/lib/core.dart
++++ b/lib/core.dart
+@@ -34,7 +34,19 @@ class Db {
+   static final changes = ValueNotifier<int>(0);
+ 
+   /// Bump when a migration is added. 0/1 = builds up to v20 (user_version was never set).
+-  static const schemaVersion = 3;
++  static const schemaVersion = 4;
++
++  /// Tables that sync to the server. Each one carries an updated_at stamp (set on every local write)
++  /// so a pull can ask only for rows newer than the last cursor.
++  static const syncedTables = [
++    'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
++    'customers', 'categories', 'tables_config', 'suppliers', 'supplier_invoices', 'supplier_payments', 'shifts', 'salaries',
++    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders',
++    'users', 'settings'
++  ];
++
++  /// UTC ISO-8601 stamp with microseconds: the sync cursor unit.
++  static String stamp() => DateTime.now().toUtc().toIso8601String();
+ 
+   static Future<void> open() async {
+     final dir = await getDatabasesPath();
+@@ -125,6 +137,20 @@ class Db {
+     await d.execute('DELETE FROM sync_queue WHERE done=0 AND id NOT IN (SELECT MAX(id) FROM sync_queue WHERE done=0 GROUP BY tbl, row_id)');
+     await d.execute('CREATE INDEX IF NOT EXISTS sync_queue_ix ON sync_queue (tbl, row_id, done)');
+     await d.execute('CREATE TRIGGER IF NOT EXISTS sync_queue_dedupe BEFORE INSERT ON sync_queue BEGIN DELETE FROM sync_queue WHERE done=0 AND tbl=NEW.tbl AND row_id IS NEW.row_id; END');
++    // v4: incremental sync. Every synced row gets a modified stamp; deletes leave a tombstone so they can travel.
++    await d.execute('CREATE TABLE IF NOT EXISTS tombstones (tbl TEXT NOT NULL, row_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tbl, row_id))');
++    await d.execute('CREATE TABLE IF NOT EXISTS sync_state (k TEXT PRIMARY KEY, v TEXT)');
++    for (final t in syncedTables) {
++      try {
++        await d.execute('ALTER TABLE "$t" ADD COLUMN updated_at TEXT');
++      } catch (_) {}
++    }
++    // Rows written before this build have no stamp: give them one fixed old value so they sort before anything new.
++    for (final t in syncedTables) {
++      try {
++        await d.execute("UPDATE \"$t\" SET updated_at='2026-01-01T00:00:00.000000Z' WHERE updated_at IS NULL OR updated_at=''");
++      } catch (_) {}
++    }
+     final uv = (await d.rawQuery('PRAGMA user_version')).first.values.first as int;
+     if (uv < schemaVersion) await d.execute('PRAGMA user_version = $schemaVersion');
+   }
+@@ -142,6 +168,7 @@ class Db {
+ 
+   /// Insert + record in sync queue.
+   static Future<void> insert(String table, Map<String, Object?> row, {String idCol = 'id'}) async {
++    if (syncedTables.contains(table)) row['updated_at'] = stamp();
+     await d.insert(table, row);
+     await d.insert('sync_queue', {'tbl': table, 'row_id': '${row[idCol]}', 'op': 'upsert', 'created_at': ts(DateTime.now())});
+     await _act(table, 'insert', '${row[idCol]}');
+@@ -181,6 +208,7 @@ class Db {
+   }
+ 
+   static Future<void> update(String table, Map<String, Object?> vals, String where, List<Object?> args, {String? rowId}) async {
++    if (syncedTables.contains(table)) vals['updated_at'] = stamp();
+     final ids = await _ids(table, where, args, rowId);
+     await d.update(table, vals, where: where, whereArgs: args);
+     final now = ts(DateTime.now());
+@@ -196,6 +224,12 @@ class Db {
+     final now = ts(DateTime.now());
+     for (final id in ids) {
+       await d.insert('sync_queue', {'tbl': table, 'row_id': id, 'op': 'delete', 'created_at': now});
++      // A tombstone so the other phone learns about the delete: without it the row simply vanished here.
++      if (syncedTables.contains(table)) {
++        try {
++          await d.insert('tombstones', {'tbl': table, 'row_id': id, 'at': stamp()}, conflictAlgorithm: ConflictAlgorithm.replace);
++        } catch (_) {}
++      }
+       await _act(table, 'delete', id);
+     }
+     changes.value++;
+@@ -220,6 +254,35 @@ class Session {
+   static String get shiftId => '${shift?['shift_id'] ?? ''}';
+ }
+ 
++/// Runs [fn] behind a small modal spinner so a short wait never looks like a frozen screen.
++Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async {
++  final nav = Navigator.of(c, rootNavigator: true);
++  var open = true;
++  showDialog<void>(
++    context: c,
++    barrierDismissible: false,
++    builder: (_) => PopScope(
++      canPop: false,
++      child: AlertDialog(
++        content: Row(children: [
++          const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
++          const SizedBox(width: 14),
++          Expanded(child: Text(msg)),
++        ]),
++      ),
++    ),
++  ).then((_) => open = false);
++  try {
++    return await fn();
++  } finally {
++    if (open) {
++      try {
++        nav.pop();
++      } catch (_) {}
++    }
++  }
++}
++
+ Future<String?> askText(BuildContext c, String title, {String hint = '', bool num = false, String init = ''}) {
+   final t = TextEditingController(text: init);
+   return showDialog<String>(
+diff --git a/lib/home.dart b/lib/home.dart
+index 4d045af..aff41c3 100644
+--- a/lib/home.dart
++++ b/lib/home.dart
+@@ -157,6 +157,37 @@ class ShiftCard extends StatefulWidget {
+ }
+ 
+ class _ShiftCardState extends State<ShiftCard> {
++  Future<List<Object?>>? _future;
++  Timer? _t;
++
++  Future<List<Object?>> _load() async {
++    final sh = await Session.loadShift();
++    if (sh == null) return <Object?>[null, 0.0, 0.0, 0.0, 0];
++    final st = await Biz.stats('${sh['business_date']}');
++    return <Object?>[sh, st['expected'], st['total_sales'], st['expenses']! + st['salaries']!, st['count']!.toInt()];
++  }
++
++  void _refresh() {
++    _t?.cancel();
++    _t = Timer(const Duration(milliseconds: 600), () {
++      if (mounted) setState(() => _future = _load());
++    });
++  }
++
++  @override
++  void initState() {
++    super.initState();
++    _future = _load();
++    Db.changes.addListener(_refresh);
++  }
++
++  @override
++  void dispose() {
++    Db.changes.removeListener(_refresh);
++    _t?.cancel();
++    super.dispose();
++  }
++
+   Widget _kv(String k, String v, {bool big = false}) => Expanded(
+         child: Column(children: [
+           Text(k, style: const TextStyle(color: Colors.white70, fontSize: 11)),
+@@ -167,12 +198,7 @@ class _ShiftCardState extends State<ShiftCard> {
+ 
+   @override
+   Widget build(BuildContext ctx) => DbBuilder((c) => FutureBuilder<List<Object?>>(
+-        future: () async {
+-          final sh = await Session.loadShift();
+-          if (sh == null) return <Object?>[null, 0.0, 0.0, 0.0, 0];
+-          final st = await Biz.stats('${sh['business_date']}');
+-          return <Object?>[sh, st['expected'], st['total_sales'], st['expenses']! + st['salaries']!, st['count']!.toInt()];
+-        }(),
++        future: _future ??= _load(),
+         builder: (ctx, snap) {
+           final d = snap.data;
+           final sh = d?[0] as Map<String, Object?>?;
+@@ -229,6 +255,30 @@ class HomePage extends StatefulWidget {
+ }
+ 
+ class _HomePageState extends State<HomePage> {
++  Future<Map<String, Object?>>? _future;
++  Timer? _t;
++
++  void _refresh() {
++    _t?.cancel();
++    _t = Timer(const Duration(milliseconds: 600), () {
++      if (mounted) setState(() => _future = load());
++    });
++  }
++
++  @override
++  void initState() {
++    super.initState();
++    _future = load();
++    Db.changes.addListener(_refresh);
++  }
++
++  @override
++  void dispose() {
++    Db.changes.removeListener(_refresh);
++    _t?.cancel();
++    super.dispose();
++  }
++
+   Future<Map<String, Object?>> load() async {
+     final bd = bizDate();
+     final st = await Biz.stats(bd);
+@@ -412,7 +462,7 @@ class _HomePageState extends State<HomePage> {
+ 
+   @override
+   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<Map<String, Object?>>(
+-        future: load(),
++        future: _future ??= load(),
+         builder: (ctx, snap) {
+           final d = snap.data;
+           final st = d?['st'] as Map<String, double>?;
+@@ -422,6 +472,21 @@ class _HomePageState extends State<HomePage> {
+           return ListView(padding: const EdgeInsets.only(bottom: 90), children: [
+             header('${d?['cafe'] ?? 'نظام الكافيه'}'),
+             const ShiftCard(),
++            ValueListenableBuilder<String>(
++              valueListenable: Sync.conflict,
++              builder: (c, msg, _) => msg.isEmpty
++                  ? const SizedBox.shrink()
++                  : Container(
++                      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
++                      padding: const EdgeInsets.all(12),
++                      decoration: BoxDecoration(color: Colors.red.withValues(alpha: .15), borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.redAccent)),
++                      child: Row(children: [
++                        const Icon(Icons.error_outline, color: Colors.redAccent),
++                        const SizedBox(width: 10),
++                        Expanded(child: Text(msg, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
++                      ]),
++                    ),
++            ),
+             if (low.isNotEmpty)
+               FadeSlide(
+                 child: InkWell(
+diff --git a/lib/main.dart b/lib/main.dart
+index cbea103..fab1a7d 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -68,6 +68,12 @@ bool can(String key) {
+ }
+ 
+ // ---------------- Sync (Supabase REST, offline queue) ----------------
++class ShiftProbe {
++  final bool known;
++  final Map<String, Object?>? shift;
++  const ShiftProbe(this.known, this.shift);
++}
++
+ class Sync {
+   static final status = ValueNotifier<String>('syncing'); // starts as "connecting"; offline, online, syncing, error, nosetup
+   static final pending = ValueNotifier<int>(0);
+@@ -107,12 +113,13 @@ class Sync {
+     } catch (_) {}
+   }
+   static const pkOf = {'shifts': 'shift_id', 'admin_received_days': 'business_date'};
+-  static const syncTables = [
+-    'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
+-    'customers', 'categories', 'tables_config', 'suppliers', 'supplier_invoices', 'supplier_payments', 'shifts', 'salaries',
+-    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders',
+-    'users', 'settings'
+-  ];
++  static const syncTables = Db.syncedTables;
++
++  /// True when the server tables have no updated_at column yet (old schema): push strips it, pull falls back to a full read.
++  static bool _serverNoStamp = false;
++
++  /// Set when two open shifts exist after a pull: shown on the home screen, never silently ignored.
++  static final conflict = ValueNotifier<String>('');
+   /// Added after the first server setup: if the server table is missing these are skipped instead of failing the whole sync.
+   static const optionalTables = {'users', 'settings'};
+ 
+@@ -274,14 +281,7 @@ class Sync {
+       // so a second phone can never push old rows over newer server rows).
+       await _autoInitialUpload();
+       failedTables.clear();
+-      var madeProgress = false;
+-      for (var i = 0; i < 400 && pending.value > 0; i++) {
+-        status.value = 'syncing';
+-        final p = await _push(conf);
+-        await refreshPending();
+-        if (!p) break;
+-        madeProgress = true;
+-      }
++      // Order he set on 2026-12-04: pull first, then push. A pull never overwrites a row that is still queued locally.
+       if (force || _lastPull == null || DateTime.now().difference(_lastPull!).inMinutes >= 3) {
+         _pulling = true;
+         try {
+@@ -291,6 +291,14 @@ class Sync {
+         }
+         _lastPull = DateTime.now();
+       }
++      var madeProgress = false;
++      for (var i = 0; i < 400 && pending.value > 0; i++) {
++        status.value = 'syncing';
++        final p = await _push(conf);
++        await refreshPending();
++        if (!p) break;
++        madeProgress = true;
++      }
+       await Db.d.rawDelete('DELETE FROM sync_queue WHERE done=1');
+       await refreshPending();
+       lastSync = DateTime.now();
+@@ -376,17 +384,31 @@ class Sync {
+         }
+       }
+       for (final id in dels) {
++        // Tombstone first: a vanished row never reaches the other phone, a tombstone does.
++        try {
++          await _req('POST', '${conf.$1}/rest/v1/tombstones', conf.$2,
++              [{'tbl': t, 'row_id': id, 'at': Db.stamp()}], {'Prefer': 'resolution=merge-duplicates,return=minimal'});
++        } catch (_) {}
+         final r = await _req('DELETE', '${conf.$1}/rest/v1/$t?$pk=eq.${Uri.encodeComponent(id)}', conf.$2);
+         if ((r['code'] as int) >= 300) throw 'DELETE $t: ${r['code']} ${r['body']}';
+       }
+       final data = <Map<String, Object?>>[];
+       for (final id in ups) {
+         final row = await Db.one('SELECT * FROM "$t" WHERE "$pk"=?', [id]);
+-        if (row != null) data.add(Map<String, Object?>.of(row)..remove('kitchen_sent'));
++        if (row == null) continue;
++        final copy = Map<String, Object?>.of(row)..remove('kitchen_sent');
++        if (_serverNoStamp) copy.remove('updated_at');
++        data.add(copy);
+       }
+       for (var i = 0; i < data.length; i += 200) {
+         final chunk = data.sublist(i, i + 200 > data.length ? data.length : i + 200);
+-        final r = await _req('POST', '${conf.$1}/rest/v1/$t?on_conflict=$pk', conf.$2, chunk, {'Prefer': 'resolution=merge-duplicates,return=minimal'});
++        var r = await _req('POST', '${conf.$1}/rest/v1/$t?on_conflict=$pk', conf.$2, chunk, {'Prefer': 'resolution=merge-duplicates,return=minimal'});
++        if ((r['code'] as int) >= 300 && '${r['body']}'.contains('updated_at')) {
++          // Server tables not migrated yet: send the row without the stamp instead of failing the whole sync.
++          _serverNoStamp = true;
++          final bare = [for (final row in chunk) (Map<String, Object?>.of(row)..remove('updated_at'))];
++          r = await _req('POST', '${conf.$1}/rest/v1/$t?on_conflict=$pk', conf.$2, bare, {'Prefer': 'resolution=merge-duplicates,return=minimal'});
++        }
+         if (optionalTables.contains(t) && _tableMissing(r)) {
+           _missingTables.add(t);
+           break;
+@@ -406,43 +428,145 @@ class Sync {
+     return progress;
+   }
+ 
+-  /// Download rows other devices added/changed. Local unsynced rows always win; deletes are not pulled.
++  /// Cursor for one table (or '_tomb' for the tombstone feed): the newest updated_at we have applied.
++  static Future<String> _cur(String t) async => (await Db.kv('cur_$t')) ?? '1970-01-01T00:00:00.000000Z';
++  static Future<void> _setCur(String t, String v) => Db.setKv('cur_$t', v);
++
++  static Map<String, Object?> _rowOf(Map m, Set<String> cols) => <String, Object?>{
++        for (final e in m.entries)
++          if (cols.contains('${e.key}'))
++            '${e.key}': e.value is bool ? ((e.value as bool) ? 1 : 0) : (e.value is Map || e.value is List ? jsonEncode(e.value) : e.value)
++      };
++
++  /// Download only rows whose updated_at is newer than the stored cursor, and apply the deletes other phones made.
+   static Future<void> _pull((String, String) conf) async {
++    await _pullTombstones(conf);
+     for (final t in syncTables) {
++      if (_missingTables.contains(t)) continue;
+       try {
+-      final pk = pkOf[t] ?? 'id';
+-      final cols = {for (final c in await Db.q('PRAGMA table_info("$t")')) '${c['name']}'};
+-      if (cols.isEmpty) continue;
+-      final locked = {for (final r in await Db.q('SELECT DISTINCT row_id FROM sync_queue WHERE done=0 AND tbl=?', [t])) '${r['row_id']}'};
+-      var off = 0;
+-      while (true) {
+-        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=*&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+-        if (optionalTables.contains(t) && _tableMissing(r)) {
+-          _missingTables.add(t);
+-          break;
+-        }
+-        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
+-        final list = jsonDecode('${r['body']}') as List;
+-        final batch = Db.d.batch();
+-        for (final raw in list) {
+-          final m = raw as Map;
+-          if (locked.contains('${m[pk]}')) continue;
+-          final row = <String, Object?>{for (final e in m.entries) if (cols.contains('${e.key}')) '${e.key}': e.value is bool ? ((e.value as bool) ? 1 : 0) : (e.value is Map || e.value is List ? jsonEncode(e.value) : e.value)};
+-          batch.insert(t, row, conflictAlgorithm: ConflictAlgorithm.replace);
+-        }
+-        await batch.commit(noResult: true);
+-        if (list.length < 1000) break;
+-        off += 1000;
+-      }
++        await _pullTable(conf, t);
+       } catch (err) {
+         failedTables.putIfAbsent(t, () => _why(err));
+         lastError = '$t: $err';
+       }
+     }
++    await _checkOpenShifts();
+     _bump = DateTime.now();
+     Db.changes.value++;
+   }
+ 
++  static Future<void> _pullTable((String, String) conf, String t) async {
++    final pk = pkOf[t] ?? 'id';
++    final cols = {for (final c in await Db.q('PRAGMA table_info("$t")')) '${c['name']}'};
++    if (cols.isEmpty) return;
++    final locked = {for (final r in await Db.q('SELECT DISTINCT row_id FROM sync_queue WHERE done=0 AND tbl=?', [t])) '${r['row_id']}'};
++    var cur = await _cur(t);
++    var off = 0;
++    var pages = 0;
++    while (pages++ < 60) {
++      final url = _serverNoStamp
++          ? '${conf.$1}/rest/v1/$t?select=*&order=$pk.asc&limit=1000&offset=$off'
++          : '${conf.$1}/rest/v1/$t?select=*&updated_at=gte.${Uri.encodeComponent(cur)}&order=updated_at.asc,$pk.asc&limit=1000&offset=$off';
++      var r = await _req('GET', url, conf.$2);
++      if ((r['code'] as int) >= 300 && '${r['body']}'.contains('updated_at') && !_serverNoStamp) {
++        // Server tables not migrated yet: one full read, then remember not to ask again.
++        _serverNoStamp = true;
++        pages = 0;
++        off = 0;
++        continue;
++      }
++      if (optionalTables.contains(t) && _tableMissing(r)) {
++        _missingTables.add(t);
++        return;
++      }
++      if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
++      final list = jsonDecode('${r['body']}') as List;
++      if (list.isEmpty) break;
++      final batch = Db.d.batch();
++      for (final raw in list) {
++        final m = raw as Map;
++        if (locked.contains('${m[pk]}')) continue;
++        batch.insert(t, _rowOf(m, cols), conflictAlgorithm: ConflictAlgorithm.replace);
++      }
++      await batch.commit(noResult: true);
++      final last = _serverNoStamp ? cur : '${(list.last as Map)['updated_at'] ?? cur}';
++      if (list.length < 1000) {
++        if (!_serverNoStamp) cur = last;
++        break;
++      }
++      if (_serverNoStamp) {
++        off += 1000;
++      } else if (last == cur) {
++        off += 1000;
++      } else {
++        cur = last;
++        off = 0;
++      }
++    }
++    if (!_serverNoStamp) await _setCur(t, cur);
++  }
++
++  static Future<void> _pullTombstones((String, String) conf) async {
++    var cur = await _cur('_tomb');
++    var off = 0;
++    var pages = 0;
++    while (pages++ < 60) {
++      final r = await _req('GET',
++          '${conf.$1}/rest/v1/tombstones?select=tbl,row_id,at&at=gte.${Uri.encodeComponent(cur)}&order=at.asc&limit=1000&offset=$off', conf.$2);
++      if ((r['code'] as int) >= 300) return; // table not created yet: nothing to apply
++      final list = jsonDecode('${r['body']}') as List;
++      if (list.isEmpty) break;
++      final batch = Db.d.batch();
++      for (final raw in list) {
++        final m = raw as Map;
++        final t = '${m['tbl']}';
++        if (!syncTables.contains(t)) continue;
++        batch.delete(t, where: '${pkOf[t] ?? 'id'}=?', whereArgs: ['${m['row_id']}']);
++      }
++      await batch.commit(noResult: true);
++      final last = '${(list.last as Map)['at'] ?? cur}';
++      if (list.length < 1000) {
++        cur = last;
++        break;
++      }
++      if (last == cur) {
++        off += 1000;
++      } else {
++        cur = last;
++        off = 0;
++      }
++    }
++    await _setCur('_tomb', cur);
++  }
++
++  /// After a pull: more than one open shift means the phones disagreed (opened while offline). Never silent.
++  static Future<void> _checkOpenShifts() async {
++    try {
++      final rows = await Db.q("SELECT shift_id, cashier_name FROM shifts WHERE status='open' ORDER BY start_time DESC");
++      if (rows.length > 1) {
++        conflict.value = 'فيه ${rows.length} ورديات مفتوحة: ${rows.map((e) => '${e['cashier_name']}').join(' و ')}. اقفل الزيادة.';
++      } else {
++        conflict.value = '';
++      }
++    } catch (_) {}
++  }
++
++  /// One small request, not a sync: is a shift open on the server right now?
++  /// known=false means we could not ask (offline or the server did not answer) and the caller must say so.
++  static Future<ShiftProbe> probeOpenShift() async {
++    final conf = await cfg();
++    if (conf == null) return const ShiftProbe(false, null);
++    if (!await hasNet()) return const ShiftProbe(false, null);
++    try {
++      final r = await _req('GET', '${conf.$1}/rest/v1/shifts?select=shift_id,cashier_name,start_time&status=eq.open&order=start_time.desc&limit=1', conf.$2);
++      if ((r['code'] as int) >= 300) return const ShiftProbe(false, null);
++      final list = jsonDecode('${r['body']}') as List;
++      return ShiftProbe(true, list.isEmpty ? null : Map<String, Object?>.from(list.first as Map));
++    } catch (_) {
++      return const ShiftProbe(false, null);
++    }
++  }
++
+   /// Queue every row of every sync table (first full upload of old data).
+   /// Rows that a first full upload would send, per table. Shown before anything is queued.
+   static Future<Map<String, int>> uploadPreview() async {
+diff --git a/lib/pages.dart b/lib/pages.dart
+index d5bf70f..fe22e4c 100644
+--- a/lib/pages.dart
++++ b/lib/pages.dart
+@@ -1,5 +1,6 @@
+ import 'package:flutter/material.dart';
+ import 'core.dart';
++import 'main.dart';
+ import 'pages2.dart';
+ import 'pages2.dart' show sumCard;
+ import 'extras.dart' show gold;
+@@ -9,7 +10,23 @@ import 'purchases_extra.dart';
+ class ShiftsPage extends StatelessWidget {
+   const ShiftsPage({super.key});
+ 
+-  static Future<double> expectedCash(String shiftId, String bd) async => (await Biz.stats(bd))['expected']!;
++  /// The expected drawer cash in ONE query instead of the eight Biz.stats runs.
++  static Future<double> expectedCash(String shiftId, String bd) async {
++    const nc = "(is_carried_forward=0 OR is_carried_forward IS NULL)";
++    final r = await Db.one('''
++      SELECT
++        (SELECT start_cash FROM shifts WHERE business_date=? AND start_cash>0 ORDER BY start_time ASC LIMIT 1) sc,
++        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND $nc) tot,
++        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND LOWER(TRIM(payment_method))='card' AND $nc) card,
++        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND LOWER(TRIM(payment_method))='transfer' AND $nc) tr,
++        (SELECT COALESCE(SUM(amount),0) FROM expenses WHERE business_date=?) exp,
++        (SELECT COALESCE(SUM(paid_amount),0) FROM salaries WHERE business_date=?) sal
++    ''', [bd, bd, bd, bd, bd, bd]);
++    final start = r?['sc'] == null ? await Biz.openingCash(bd) : num0(r?['sc']);
++    final total = num0(r?['tot']);
++    final cash = total - num0(r?['card']) - num0(r?['tr']);
++    return start + cash - num0(r?['exp']) - num0(r?['sal']);
++  }
+ 
+   static Future<void> open(BuildContext c) async {
+     final v = await askText(c, 'فتح وردية: رصيد بداية الدرج', num: true, hint: 'مبلغ الكاش');
+@@ -19,6 +36,18 @@ class ShiftsPage extends StatelessWidget {
+       if (c.mounted) toast(c, 'توجد وردية مفتوحة بالفعل باسم ${Session.shift!['cashier_name']}');
+       return;
+     }
++    // One small server question, not a full sync: is the other phone already on an open shift?
++    final probe = await withBusy(c, 'بنتأكد من الوردية على السيرفر...', () => Sync.probeOpenShift());
++    final remote = probe.shift;
++    if (remote != null && '${remote['shift_id']}'.isNotEmpty) {
++      if (c.mounted) toast(c, 'فيه وردية مفتوحة على الجهاز التاني باسم ${remote['cashier_name']}. اقفلها الأول.');
++      return;
++    }
++    if (!probe.known) {
++      if (!c.mounted) return;
++      final go = await confirmDlg(c, 'مفيش اتصال بالسيرفر دلوقتي.\nالوردية هتتفتح على الجهاز ده بس، وأول ما النت يرجع هيتم التحقق من الجهاز التاني. نكمل؟');
++      if (!go) return;
++    }
+     final now = DateTime.now();
+     await Db.insert(
+         'shifts',
+@@ -46,10 +75,9 @@ class ShiftsPage extends StatelessWidget {
+       if (c.mounted) toast(c, 'فيه طاولات مفتوحة. اقفلها الأول.');
+       return;
+     }
+-    final exp = await expectedCash('${s['shift_id']}', '${s['business_date']}');
+-    if (!c.mounted) return;
+-    final ok = await confirmDlg(c, 'قفل الوردية؟ الكاش المتوقع في الدرج: ${money(exp)}');
+-    if (!ok) return;
++    // The dialog opens immediately; the expected cash is computed behind it, with a spinner, never in front of it.
++    final exp = await showDialog<double>(context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
++    if (exp == null) return;
+     await Db.update('shifts', {'status': 'closed', 'end_time': ts(DateTime.now()), 'end_cash_expected': exp}, 'shift_id=?', [s['shift_id']]);
+     await Session.loadShift();
+     Db.changes.value++;
+@@ -234,3 +262,48 @@ Future<void> adminExpenseForPayment(String supplier, double amount, String invoi
+     'source_type': 'supplier_payment', 'source_ref_id': ref,
+   });
+ }
++
++
++/// Close-shift confirmation. Appears at once and fills the expected cash in when the one query returns.
++class CloseShiftDialog extends StatefulWidget {
++  final String shiftId;
++  final String bd;
++  const CloseShiftDialog({super.key, required this.shiftId, required this.bd});
++  @override
++  State<CloseShiftDialog> createState() => _CloseShiftDialogState();
++}
++
++class _CloseShiftDialogState extends State<CloseShiftDialog> {
++  double? _exp;
++  String? _err;
++  @override
++  void initState() {
++    super.initState();
++    ShiftsPage.expectedCash(widget.shiftId, widget.bd).then((v) {
++      if (mounted) setState(() => _exp = v);
++    }).catchError((Object e) {
++      if (mounted) setState(() => _err = 'مقدرتش أحسب الكاش: $e');
++    });
++  }
++
++  @override
++  Widget build(BuildContext c) => AlertDialog(
++        title: const Text('قفل الوردية؟'),
++        content: _err != null
++            ? Text(_err!)
++            : _exp == null
++                ? const Row(children: [
++                    SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
++                    SizedBox(width: 14),
++                    Expanded(child: Text('بنحسب الكاش المتوقع في الدرج...')),
++                  ])
++                : Text('الكاش المتوقع في الدرج: ${money(_exp!)}'),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
++          FilledButton(
++            onPressed: _exp == null ? null : () => Navigator.pop(c, _exp),
++            child: const Text('تأكيد القفل'),
++          ),
++        ],
++      );
++}
+diff --git a/lib/update_prompt.dart b/lib/update_prompt.dart
+index 5cd7a37..6b6ac9b 100644
+--- a/lib/update_prompt.dart
++++ b/lib/update_prompt.dart
+@@ -68,7 +68,7 @@ class _UpdateNowCardState extends State<UpdateNowCard> {
+               child: Column(mainAxisSize: MainAxisSize.min, children: [
+                 const Icon(Icons.system_update_alt, color: gold, size: 40),
+                 const SizedBox(height: 10),
+-                Text('فيه نسخة جديدة (${widget.info.build})', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold, color: gold)),
++                Text('فيه نسخة جديدة (${widget.info.tag.replaceFirst(RegExp(r'^[vV]'), '')})', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold, color: gold)),
+                 const SizedBox(height: 6),
+                 const Text('بياناتك هتفضل زي ما هي، وبناخد نسخة احتياطية قبل التحديث.', textAlign: TextAlign.center, style: TextStyle(fontSize: 13, height: 1.5, color: Colors.white70)),
+                 const SizedBox(height: 18),
+diff --git a/lib/updater.dart b/lib/updater.dart
+index e1ed8bd..105ad29 100644
+--- a/lib/updater.dart
++++ b/lib/updater.dart
+@@ -7,7 +7,8 @@ import 'package:path_provider/path_provider.dart';
+ import 'core.dart';
+ 
+ /// Must match the number after "+" in pubspec.yaml (a test checks this).
+-const int kBuildNumber = 26;
++/// 1.0.0 -> 1000000, and every later release is major*1000000 + minor*1000 + patch.
++const int kBuildNumber = 1000000;
+ 
+ /// What is shown and compared: the build number Android reports for the installed package (set at startup).
+ int currentBuild = kBuildNumber;
+@@ -33,6 +34,11 @@ class Updater {
+ 
+   /// Release convention: tag "v<build>" (e.g. v22) and one asset ending in .apk.
+   static int buildFromTag(String tag) {
++    final t = tag.trim().replaceFirst(RegExp(r'^[vV]'), '');
++    final sem = RegExp(r'^(\d+)\.(\d+)\.(\d+)$').firstMatch(t);
++    if (sem != null) {
++      return int.parse(sem.group(1)!) * 1000000 + int.parse(sem.group(2)!) * 1000 + int.parse(sem.group(3)!);
++    }
+     final m = RegExp(r'(\d+)\s*$').firstMatch(tag.trim());
+     return m == null ? 0 : int.parse(m.group(1)!);
+   }
+diff --git a/pubspec.yaml b/pubspec.yaml
+index c9bb78e..835d20c 100644
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
+ # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+ # In Windows, build-name is used as the major, minor, and patch parts
+ # of the product and file versions while build-number is used as the build suffix.
+-version: 1.0.26+26
++version: 1.0.0+1000000
+ 
+ environment:
+   sdk: ^3.6.2
+diff --git a/supabase_sync_v2.sql b/supabase_sync_v2.sql
+new file mode 100644
+index 0000000..57ed73e
+--- /dev/null
++++ b/supabase_sync_v2.sql
+@@ -0,0 +1,56 @@
++-- Cafe cashier: incremental sync (v2)
++-- Run once in Supabase > SQL Editor. Safe to run again: it only adds, never deletes.
++--
++-- What it does
++--   * Adds updated_at to every synced table, with a trigger that stamps it on every insert/update.
++--   * Adds an index on updated_at so "give me rows newer than X" is cheap.
++--   * Adds a tombstones table so a delete travels to the other phone.
++--   * Backfills updated_at so the first pull after this runs is still correct.
++--
++-- After this, a phone asks only for rows newer than its last cursor instead of downloading everything.
++
++create table if not exists public.tombstones (
++  tbl text not null,
++  row_id text not null,
++  at timestamptz not null default now(),
++  primary key (tbl, row_id)
++);
++create index if not exists tombstones_at_idx on public.tombstones (at);
++grant select, insert, update, delete on public.tombstones to anon, authenticated;
++
++create or replace function public.ghonem_touch() returns trigger as $$
++begin
++  new.updated_at = now();
++  return new;
++end;
++$$ language plpgsql;
++
++do $$
++declare
++  t text;
++  tables text[] := array[
++    'items','inventory','salary_employees','sales','expenses','rental_tables','employee_consumption','raw_material_transactions',
++    'customers','categories','tables_config','suppliers','supplier_invoices','supplier_payments','shifts','salaries',
++    'daily_consumption','orders','sales_returns','units','admin_expenses','inventory_logs','admin_received_days',
++    'purchase_returns','purchase_orders','users','settings'
++  ];
++begin
++  foreach t in array tables loop
++    if exists (select 1 from information_schema.tables where table_schema='public' and table_name=t) then
++      execute format('alter table public.%I add column if not exists updated_at timestamptz', t);
++      execute format('update public.%I set updated_at = now() - (random() * interval ''120 days'') where updated_at is null', t);
++      execute format('alter table public.%I alter column updated_at set default now()', t);
++      execute format('create index if not exists %I on public.%I (updated_at)', t||'_updated_at_idx', t);
++      execute format('drop trigger if exists %I on public.%I', t||'_touch', t);
++      execute format('create trigger %I before insert or update on public.%I for each row execute function public.ghonem_touch()', t||'_touch', t);
++    end if;
++  end loop;
++end $$;
++
++-- Check: every synced table should show has_updated_at = true
++select c.relname as table_name, (a.attname is not null) as has_updated_at
++from pg_class c
++join pg_namespace n on n.oid = c.relnamespace
++left join pg_attribute a on a.attrelid = c.oid and a.attname = 'updated_at' and a.attnum > 0
++where n.nspname = 'public' and c.relkind = 'r'
++order by 1;
