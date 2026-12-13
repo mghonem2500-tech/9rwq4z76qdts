@@ -24,12 +24,20 @@ jobs:
           sdkmanager=$(find -L "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -Vr | head -n 1)
           test -x "$sdkmanager"
           "$sdkmanager" --sdk_root="$SDK_ROOT" 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
-          echo no | "${sdkmanager%/*}/avdmanager" create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/cafe-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "${sdkmanager%/*}/avdmanager" create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2 -p "$ANDROID_AVD_HOME/cafe-smoke.avd"
+          if [[ ! -f "$ANDROID_AVD_HOME/cafe-smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/cafe-smoke.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/cafe-smoke.ini"
+          fi
+          test -s "$ANDROID_AVD_HOME/cafe-smoke.avd/config.ini"
+          printf 'ANDROID_AVD_HOME=%s\n' "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
           printf '%s\n' "$SDK_ROOT/platform-tools" "$SDK_ROOT/emulator" >> "$GITHUB_PATH"
       - name: Fresh install and read-only first download on Android
         shell: bash
         run: |
           mkdir -p evidence
+          emulator -list-avds | grep -Fx cafe-smoke
           adb start-server
           emulator -avd cafe-smoke -accel on -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics -ports 5554,5555 > /tmp/cafe-emulator.log 2>&1 &
           emu=$!
