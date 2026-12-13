@@ -6,6 +6,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: cafe-cashier-1-0-1
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Apply the pending source patch
-        run: git apply --verbose cafe-sync-fix.diff
+        run: base64 -d cafe-sync-v101.patch.gz.b64 | gzip -d | git apply --verbose
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -25,45 +29,45 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          # Pinned to the version this project was created with (.metadata create_revision
-          # d8a9f9a52e5af486f80d932e838ee93861ffd863 = Flutter 3.27.4, Dart 3.6.2, which is
-          # what pubspec.yaml asks for). Newer Flutter tools reject this project's pinned
-          # Android Gradle Plugin 8.1.0 as incompatible with its Kotlin plugin 2.1.0.
           flutter-version: '3.27.4'
           cache: true
 
       - name: Write the signing key from secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > android/app/cafe-release.jks
-          cat > android/key.properties <<EOF
-          storePassword=${{ secrets.ANDROID_STORE_PASSWORD }}
-          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
-          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
-          storeFile=cafe-release.jks
-          EOF
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/cafe-release.jks
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=cafe-release.jks\n' \
+            "$ANDROID_STORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" > android/key.properties
 
-      - name: Build
+      - name: Test sync and build signed APK
+        env:
+          CAFE_PUBLISHABLE: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
+          if [[ "$CAFE_PUBLISHABLE" != sb_publishable_* ]]; then
+            echo 'The project publishable key is missing or is the wrong type.' >&2
+            exit 1
+          fi
           flutter pub get
-          flutter build apk --release
+          flutter test test/incremental_sync_test.dart test/firstrun_test.dart
+          flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000001_public.apk
 
-      - name: Show what was produced
-        run: |
-          ls -l build/app/outputs/flutter-apk/
-          ls -l android/app/cafe-release.jks
+      - name: Upload the candidate APK for smoke testing
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-cashier-1.0.1-candidate
+          path: cafe_cashier_update_v1000001_public.apk
+          if-no-files-found: error
 
-      - name: Publish the pre-release
+      - name: Stage the manual pre-release (do not publish before smoke test)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000000_public.apk
-          gh release create v1.0.0 cafe_cashier_update_v1000000_public.apk \
-            --title "v1.0.0" \
-            --notes "1.0.0: shift open and close no longer freeze, the dashboard no longer recomputes on every change, and sync now sends and receives only what changed." \
-            --prerelease
-
-      - name: Upload the artifact too
-        uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          gh release create v1.0.1 cafe_cashier_update_v1000001_public.apk \
+            --target "$GITHUB_SHA" --title 'v1.0.1' --notes 'Incremental sync, clean-install setup, and faster shift open and close. Manual test release.' \
+            --draft --prerelease --latest=false
