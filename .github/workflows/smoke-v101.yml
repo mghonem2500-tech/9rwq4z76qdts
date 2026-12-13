@@ -1,0 +1,87 @@
+name: smoke-v101
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Download the exact signed release candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cafe-cashier-1.0.1-candidate
+          run-id: 49121799786
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify signed bytes and prepare Android emulator
+        run: |
+          echo '78be81250c96dd320d480270eb66beeec0352dec7d037948aac1aaed4dafea6a  cafe_cashier_update_v1000001_public.apk' | sha256sum -c
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sdkmanager 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          echo no | avdmanager create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2
+      - name: Fresh install and read-only first download on Android
+        shell: bash
+        run: |
+          mkdir -p evidence
+          adb start-server
+          emulator -avd cafe-smoke -accel on -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics -ports 5554,5555 > /tmp/cafe-emulator.log 2>&1 &
+          emu=$!
+          trap 'adb emu kill || kill "$emu" || true' EXIT
+          for i in $(seq 1 90); do
+            if [[ "$(timeout 3 adb shell getprop sys.boot_completed 2>/tmp/cafe-adb.log | tr -d '\r')" == 1 ]]; then break; fi
+            kill -0 "$emu" || { tail -n 30 /tmp/cafe-emulator.log; exit 1; }
+            sleep 2
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+          if adb shell pm path com.cafe.cafe_cashier | grep -q '^package:'; then exit 1; fi
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb install cafe_cashier_update_v1000001_public.apk
+          adb shell input keyevent 82
+          adb shell am start -n com.cafe.cafe_cashier/.MainActivity
+          python3 - <<'PY'
+          import re, subprocess as sp, time, xml.etree.ElementTree as ET
+          def adb(*args,timeout=15):
+              return sp.check_output(['adb',*args],timeout=timeout,stderr=sp.DEVNULL)
+          def capture(name):
+              with open('evidence/'+name+'.png','wb') as f: f.write(adb('exec-out','screencap','-p'))
+          def node_if(predicate, stage, deadline):
+              end=time.monotonic()+deadline
+              while time.monotonic()<end:
+                  try:
+                      adb('shell','rm','-f','/sdcard/cafe-smoke.xml')
+                      adb('shell','uiautomator','dump','/sdcard/cafe-smoke.xml',timeout=8)
+                      root=ET.fromstring(adb('exec-out','cat','/sdcard/cafe-smoke.xml'))
+                      for n in root.iter('node'):
+                          text=n.get('text') or n.get('content-desc') or ''
+                          if 'فشل' in text or 'مش متظبط' in text or 'مفيش إنترنت' in text:
+                              capture('smoke-error')
+                              raise SystemExit('App displayed a first-run error in '+stage)
+                          if predicate(text.strip()): return n
+                  except (sp.TimeoutExpired, sp.CalledProcessError, ET.ParseError): pass
+                  time.sleep(1)
+              capture('smoke-timeout')
+              raise SystemExit('Timed out waiting for '+stage)
+          def tap(n):
+              x,y,xx,yy=map(int,re.findall(r'\d+',n.get('bounds','')))
+              adb('shell','input','tap',str((x+xx)//2),str((y+yy)//2))
+          capture('initial-launch')
+          n=node_if(lambda t:'تحميل بيانات الكافيه' in t,'fresh install download button',45)
+          capture('first-run'); tap(n)
+          n=node_if(lambda t:t in ('حمّل','حمل'),'server row-count confirmation',120)
+          capture('download-preview'); tap(n)
+          node_if(lambda t:t=='دخول','login after all rows were stored',180)
+          capture('login-after-sync')
+          print('PASS: clean signed install opened with no configuration, reached the server, completed confirmed download, and reached login.')
+          PY
+      - name: Save the UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-v101-smoke-evidence
+          path: evidence/*.png
+          if-no-files-found: ignore
