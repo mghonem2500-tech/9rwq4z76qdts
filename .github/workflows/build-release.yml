@@ -25,7 +25,11 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: stable
+          # Pinned to the version this project was created with (.metadata create_revision
+          # d8a9f9a52e5af486f80d932e838ee93861ffd863 = Flutter 3.27.4, Dart 3.6.2, which is
+          # what pubspec.yaml asks for). Newer Flutter tools reject this project's pinned
+          # Android Gradle Plugin 8.1.0 as incompatible with its Kotlin plugin 2.1.0.
+          flutter-version: '3.27.4'
           cache: true
 
       - name: Write the signing key from secrets
