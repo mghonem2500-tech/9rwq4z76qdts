@@ -20,8 +20,12 @@ jobs:
           echo '78be81250c96dd320d480270eb66beeec0352dec7d037948aac1aaed4dafea6a  cafe_cashier_update_v1000001_public.apk' | sha256sum -c
           test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
-          sdkmanager 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
-          echo no | avdmanager create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=$(find -L "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -Vr | head -n 1)
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$SDK_ROOT" 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          echo no | "${sdkmanager%/*}/avdmanager" create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2
+          printf '%s\n' "$SDK_ROOT/platform-tools" "$SDK_ROOT/emulator" >> "$GITHUB_PATH"
       - name: Fresh install and read-only first download on Android
         shell: bash
         run: |
