@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cafe-cashier-1-0-3
+  group: cafe-cashier-1-0-4
   cancel-in-progress: false
 
 jobs:
@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Apply the pending source patch
-        run: base64 -d cafe-sync-v103.patch.gz.b64 | gzip -d | git apply --verbose
+        run: base64 -d cafe-sync-v104.patch.gz.b64 | gzip -d | git apply --verbose
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -53,21 +53,129 @@ jobs:
             exit 1
           fi
           flutter pub get
-          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart
+          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart
           flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
-          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000003_public.apk
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000004_public.apk
 
       - name: Upload the candidate APK for smoke testing
         uses: actions/upload-artifact@v4
         with:
-          name: cafe-cashier-1.0.3-candidate
-          path: cafe_cashier_update_v1000003_public.apk
+          name: cafe-cashier-1.0.4-candidate
+          path: cafe_cashier_update_v1000004_public.apk
+          if-no-files-found: error
+
+      - name: Build a test-only APK running behind a published version
+        env:
+          CAFE_PUBLISHABLE: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          flutter build apk --release --build-name=1.0.2 --build-number=1000002 --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_update_smoke_only.apk
+
+      - name: Upload the test-only APK privately to the workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-updater-test-only
+          path: cafe_update_smoke_only.apk
           if-no-files-found: error
 
       - name: Stage the manual pre-release (do not publish before smoke test)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.3 cafe_cashier_update_v1000003_public.apk \
-            --target "$GITHUB_SHA" --title 'v1.0.3' --notes 'Queue recipe consumption and stock updates during checkout, and recover local consumption rows safely.' \
+          gh release create v1.0.4 cafe_cashier_update_v1000004_public.apk \
+            --target "$GITHUB_SHA" --title 'v1.0.4' --notes 'The in-app updater now checks published releases including pre-releases, and still asks before downloading or installing.' \
             --draft --prerelease --latest=false
+
+  android:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Download the exact signed release candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cafe-updater-test-only
+      - name: Download the published 1.0.3 for the upgrade test
+        run: |
+          curl -fsSL https://github.com/mghonem2500-tech/9rwq4z76qdts/releases/download/v1.0.3/cafe_cashier_update_v1000003_public.apk -o old-1.0.3.apk
+          echo "3b478a0e0e4b21c2045564767f7568cfe21d24298e82e33dc63dc5a5c2eed987  old-1.0.3.apk" | sha256sum -c
+      - name: Download the exact publishable candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cafe-cashier-1.0.4-candidate
+      - name: Verify signed bytes and prepare Android emulator
+        run: |
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -Vr | head -n 1)
+          "$aapt" dump badging cafe_update_smoke_only.apk | grep "versionCode='1000002'"
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager=$(find -L "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -Vr | head -n 1)
+          test -x "$sdkmanager"
+          "$sdkmanager" --sdk_root="$SDK_ROOT" 'platform-tools' 'emulator' 'system-images;android-34;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/cafe-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "${sdkmanager%/*}/avdmanager" create avd --force -n cafe-smoke -k 'system-images;android-34;google_apis;x86_64' --device pixel_2 -p "$ANDROID_AVD_HOME/cafe-smoke.avd"
+          if [[ ! -f "$ANDROID_AVD_HOME/cafe-smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/cafe-smoke.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/cafe-smoke.ini"
+          fi
+          test -s "$ANDROID_AVD_HOME/cafe-smoke.avd/config.ini"
+          printf 'ANDROID_AVD_HOME=%s\n' "$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$SDK_ROOT/platform-tools" "$SDK_ROOT/emulator" >> "$GITHUB_PATH"
+      - name: Verify the published newer pre-release is offered on Android
+        shell: bash
+        run: |
+          mkdir -p evidence
+          emulator -list-avds | grep -Fx cafe-smoke
+          adb start-server
+          emulator -avd cafe-smoke -accel on -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -no-metrics -ports 5554,5555 > /tmp/cafe-emulator.log 2>&1 &
+          emu=$!
+          trap 'adb emu kill || kill "$emu" || true' EXIT
+          for i in $(seq 1 90); do
+            if [[ "$(timeout 3 adb shell getprop sys.boot_completed 2>/tmp/cafe-adb.log | tr -d '\r')" == 1 ]]; then break; fi
+            kill -0 "$emu" || { tail -n 30 /tmp/cafe-emulator.log; exit 1; }
+            sleep 2
+          done
+          [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]
+          if adb shell pm path com.cafe.cafe_cashier | grep -q '^package:'; then exit 1; fi
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb install old-1.0.3.apk
+          adb install -r cafe_cashier_update_v1000004_public.apk
+          adb shell dumpsys package com.cafe.cafe_cashier | grep 'versionName=1.0.4'
+          adb uninstall com.cafe.cafe_cashier
+          adb install cafe_update_smoke_only.apk
+          adb shell pm clear com.cafe.cafe_cashier
+          adb shell input keyevent 82
+          adb shell am start -n com.cafe.cafe_cashier/.MainActivity
+          python3 - <<'PY'
+          import subprocess as sp, time, xml.etree.ElementTree as ET
+          def adb(*args,timeout=15):
+              return sp.check_output(['adb',*args],timeout=timeout,stderr=sp.DEVNULL)
+          def capture(name):
+              with open('evidence/'+name+'.png','wb') as f: f.write(adb('exec-out','screencap','-p'))
+          stop=time.monotonic()+100
+          while time.monotonic()<stop:
+              try:
+                  adb('shell','rm','-f','/sdcard/cafe-update.xml')
+                  adb('shell','uiautomator','dump','/sdcard/cafe-update.xml',timeout=8)
+                  root=ET.fromstring(adb('exec-out','cat','/sdcard/cafe-update.xml'))
+                  labels=[n.get('text') or n.get('content-desc') or '' for n in root.iter('node')]
+                  if any('نسخة جديدة (1.0.3)' in t for t in labels) and any('تحديث الآن' in t for t in labels) and any('بعدين' in t for t in labels):
+                      capture('update-offered')
+                      print('PASS: running version code 1000002 offered the live GitHub v1.0.3 pre-release with Update and Later choices.')
+                      break
+              except (sp.TimeoutExpired,sp.CalledProcessError,ET.ParseError): pass
+              time.sleep(2)
+          else:
+              capture('update-not-offered')
+              raise SystemExit('Expected live v1.0.3 pre-release was not offered')
+          PY
+      - name: Save the UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-v104-updater-evidence
+          path: evidence/*.png
+          if-no-files-found: ignore
