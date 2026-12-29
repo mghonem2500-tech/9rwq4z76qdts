@@ -40,7 +40,7 @@ Future<void> applyStock(List<Map<String, Object?>> lines, num direction,
     final invId = '${l['inventory_id'] ?? ''}';
     final q = num0(l['qty']) * direction;
     if (invId.isEmpty || q == 0) continue;
-    await Db.exec('UPDATE inventory SET stock = COALESCE(stock,0) + ? WHERE id = ?', [q, invId]);
+    await Db.updateStock(invId, q);
     await Db.insert('raw_material_transactions', {
       'id': newId('rmt_'),
       'material': '${l['iname'] ?? ''}',

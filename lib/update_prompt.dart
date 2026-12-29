@@ -68,7 +68,7 @@ class _UpdateNowCardState extends State<UpdateNowCard> {
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 const Icon(Icons.system_update_alt, color: gold, size: 40),
                 const SizedBox(height: 10),
-                Text('فيه نسخة جديدة (${widget.info.build})', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold, color: gold)),
+                Text('فيه نسخة جديدة (${widget.info.tag.replaceFirst(RegExp(r'^[vV]'), '')})', style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold, color: gold)),
                 const SizedBox(height: 6),
                 const Text('بياناتك هتفضل زي ما هي، وبناخد نسخة احتياطية قبل التحديث.', textAlign: TextAlign.center, style: TextStyle(fontSize: 13, height: 1.5, color: Colors.white70)),
                 const SizedBox(height: 18),

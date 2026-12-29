@@ -962,7 +962,7 @@ Future<String?> closeTable(String tableId, String tableName, String method, List
     }
   }
   final snap = rental == null ? null : rentalSnap(rental);
-  final queued = <String>[];
+  try {
   await db.transaction((tx) async {
     final merged = <String, Map<String, Object?>>{};
     for (final o in orders) {
@@ -971,8 +971,7 @@ Future<String?> closeTable(String tableId, String tableName, String method, List
     }
     for (final m in merged.values) {
       final id = newId('sale_');
-      queued.add(id);
-      await tx.insert('sales', {
+      await Db.insertIn(tx, 'sales', {
         'id': id,
         'table_id': tableId,
         'item_name': m['item_name'],
@@ -991,8 +990,7 @@ Future<String?> closeTable(String tableId, String tableName, String method, List
     }
     if (rental != null && snap != null) {
       final id = newId('sale_');
-      queued.add(id);
-      await tx.insert('sales', {
+      await Db.insertIn(tx, 'sales', {
         'id': id,
         'table_id': tableId,
         'item_name': 'إيجار طاولة $tableName (${rentalLabel('${rental['rental_type']}')})',
@@ -1008,28 +1006,26 @@ Future<String?> closeTable(String tableId, String tableName, String method, List
         'business_date': bd,
         'payment_method': method,
       });
-      await tx.update('rental_tables', {'status': 'closed'}, where: 'id=?', whereArgs: [rental['id']]);
+      await Db.updateIn(tx, 'rental_tables', {'status': 'closed'}, 'id=?', [rental['id']]);
     }
     for (final e in need.entries) {
-      await tx.rawUpdate('UPDATE inventory SET stock = stock - ? WHERE name = ?', [e.value, e.key]);
-      final ex = await tx.rawQuery('SELECT id FROM daily_consumption WHERE date=? AND material=? LIMIT 1', [bd, e.key]);
-      if (ex.isNotEmpty) {
-        await tx.rawUpdate('UPDATE daily_consumption SET total = total + ? WHERE date=? AND material=?', [e.value, bd, e.key]);
-      } else {
-        await tx.insert('daily_consumption', {'date': bd, 'material': e.key, 'total': e.value, 'month': int.parse(month), 'year': int.parse(year)});
+      final inventory = await tx.rawQuery('SELECT id,stock FROM inventory WHERE name=? LIMIT 2', [e.key]);
+      if (inventory.length > 1) throw StateError('Ambiguous recipe inventory');
+      if (inventory.isNotEmpty) {
+        final item = inventory.single;
+        if (num0(item['stock']) < e.value) throw StateError('Recipe stock changed before checkout');
+        await Db.changeStockIn(tx, '${item['id']}', -e.value);
       }
+      await Db.recordDailyIn(tx, bd, e.key, e.value);
     }
     for (final o in orders) {
-      await tx.delete('orders', where: 'id=?', whereArgs: [o['id']]);
-      await tx.insert('sync_queue', {'tbl': 'orders', 'row_id': '${o['id']}', 'op': 'delete', 'created_at': closeTime});
+      await Db.deleteIn(tx, 'orders', 'id=?', [o['id']]);
       await tx.delete('kitchen_order_states', where: 'order_id=?', whereArgs: [o['id']]);
     }
     final left = await tx.rawQuery('SELECT COUNT(*) n FROM orders WHERE table_id=?', [tableId]);
-    if (int0(left.first['n']) == 0) await tx.update('tables_config', {'customer_name': ''}, where: 'id=?', whereArgs: [tableId]);
-    for (final id in queued) {
-      await tx.insert('sync_queue', {'tbl': 'sales', 'row_id': id, 'op': 'upsert', 'created_at': closeTime});
-    }
+    if (int0(left.first['n']) == 0) await Db.updateIn(tx, 'tables_config', {'customer_name': ''}, 'id=?', [tableId]);
   });
+  } catch (_) { return 'متمش قفل الطاولة. راجع المخزون وحاول تاني.'; }
   Db.changes.value++;
   return null;
 }

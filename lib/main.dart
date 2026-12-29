@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:bcrypt/bcrypt.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
 import 'core.dart';
 import 'tables.dart';
 import 'pages.dart';
@@ -25,26 +24,38 @@ Future<void> main() async {
   ErrorWidget.builder = (d) => Container(
       color: const Color(0xFF3B0A0A),
       padding: const EdgeInsets.all(8),
-      child: SingleChildScrollView(child: Text('خطأ: ${d.exceptionAsString()}', textDirection: TextDirection.ltr, style: const TextStyle(color: Colors.white, fontSize: 11))));
+      child: SingleChildScrollView(
+          child: Text('خطأ: ${d.exceptionAsString()}',
+              textDirection: TextDirection.ltr,
+              style: const TextStyle(color: Colors.white, fontSize: 11))));
   try {
     await Db.open();
   } catch (e, st) {
-    runApp(MaterialApp(home: Scaffold(body: SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(16), child: SelectableText('فشل فتح قاعدة البيانات:\n$e\n$st', textDirection: TextDirection.ltr))))));
+    runApp(MaterialApp(
+        home: Scaffold(
+            body: SafeArea(
+                child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: SelectableText('فشل فتح قاعدة البيانات:\n$e\n$st',
+                        textDirection: TextDirection.ltr))))));
     return;
   }
   await Sync.ensureDefaults();
   await Sync.loadAuth();
   await Sync.loadUploadNote();
-  Sync.start();
   Widget home = const LoginPage();
   try {
     final nu = int0((await Db.one('SELECT COUNT(*) n FROM users'))?['n']);
-    if (nu == 0) home = const FirstRunPage();
+    if (nu == 0 ||
+        (await Db.kv('initial_download_in_progress') ?? '').isNotEmpty)
+      home = const FirstRunPage();
   } catch (_) {}
   try {
     final sid = await Db.kv('session_user');
-    if (sid != null && sid.isNotEmpty) {
-      final u = await Db.one("SELECT * FROM users WHERE id=? AND COALESCE(status,'active')='active'", [sid]);
+    if (home is! FirstRunPage && sid != null && sid.isNotEmpty) {
+      final u = await Db.one(
+          "SELECT * FROM users WHERE id=? AND COALESCE(status,'active')='active'",
+          [sid]);
       if (u != null) {
         Session.user = u;
         await Session.loadShift();
@@ -52,6 +63,7 @@ Future<void> main() async {
       }
     }
   } catch (_) {}
+  if (home is! FirstRunPage) Sync.start();
   await Prefs.load();
   runApp(CafeApp(home: home));
   Updater.silentCheck().then((_) => showUpdatePromptIfAvailable());
@@ -68,9 +80,42 @@ bool can(String key) {
 }
 
 // ---------------- Sync (Supabase REST, offline queue) ----------------
+class _SyncReadError implements Exception {
+  final String table;
+  final Map<String, dynamic> response;
+  const _SyncReadError(this.table, this.response);
+  @override
+  String toString() => "GET $table: ${response['code']} ${response['body']}";
+}
+
+class PullProgress {
+  final String table;
+  final int loaded;
+  final int? expected;
+  const PullProgress(this.table, this.loaded, this.expected);
+  int? get remaining => expected == null ? null : (expected! - loaded).clamp(0, expected!);
+}
+
+const syncTableLabels = <String, String>{
+  'items': 'المنتجات', 'inventory': 'المخزون', 'salary_employees': 'الموظفين',
+  'sales': 'المبيعات', 'expenses': 'المصروفات', 'rental_tables': 'الطاولات المؤجرة',
+  'employee_consumption': 'استهلاك الموظفين', 'raw_material_transactions': 'حركات المخزون',
+  'customers': 'العملاء', 'categories': 'الأقسام', 'tables_config': 'إعدادات الطاولات',
+  'suppliers': 'الموردين', 'supplier_invoices': 'فواتير الموردين', 'supplier_payments': 'مدفوعات الموردين',
+  'shifts': 'الورديات', 'salaries': 'المرتبات', 'daily_consumption': 'الاستهلاك اليومي',
+  'orders': 'الطلبات', 'sales_returns': 'مرتجعات المبيعات', 'units': 'الوحدات',
+  'admin_expenses': 'مصروفات الإدارة', 'inventory_logs': 'سجل المخزون',
+  'admin_received_days': 'استلام الخزنة', 'purchase_returns': 'مرتجعات المشتريات',
+  'purchase_orders': 'أوامر الشراء', 'users': 'المستخدمين', 'settings': 'الإعدادات',
+  'tombstones': 'مراجعة الحذف',
+};
+String syncTableLabel(String table) => syncTableLabels[table] ?? table;
+
 class Sync {
-  static final status = ValueNotifier<String>('syncing'); // starts as "connecting"; offline, online, syncing, error, nosetup
+  static final status = ValueNotifier<String>(
+      'syncing'); // starts as "connecting"; offline, online, syncing, error, nosetup
   static final pending = ValueNotifier<int>(0);
+  static final pullProgress = ValueNotifier<PullProgress?>(null);
   static String lastError = '';
   static Timer? _t;
   static bool _busy = false;
@@ -81,13 +126,17 @@ class Sync {
   /// A service can only be started while the app is visible. If it cannot start, sync just works as before.
   static Future<void> _service() async {
     try {
-      final need = pending.value > 0 && status.value != 'error' && status.value != 'nosetup';
+      final need = pending.value > 0 &&
+          status.value != 'error' &&
+          status.value != 'nosetup';
       if (!need) {
         await Native.stopSync();
         return;
       }
       if (Native.serviceOn || !fg) return;
-      if (pending.value > 300 && !await Native.notifGranted() && (await Db.kv('notif_asked')) != '1') {
+      if (pending.value > 300 &&
+          !await Native.notifGranted() &&
+          (await Db.kv('notif_asked')) != '1') {
         await Db.setKv('notif_asked', '1');
         final c = navKey.currentContext;
         if (c != null && c.mounted) {
@@ -97,8 +146,13 @@ class Sync {
                   textDirection: TextDirection.rtl,
                   child: AlertDialog(
                     title: const Text('السماح بالإشعارات'),
-                    content: const Text('عشان الرفع الكبير يكمل وانت في تطبيق تاني، الكاشير بيظهر إشعار صغير «جاري المزامنة» وبيختفي أول ما يخلص. اضغط «تمام» وبعدين «سماح».'),
-                    actions: [TextButton(onPressed: () => Navigator.of(c).pop(), child: const Text('تمام'))],
+                    content: const Text(
+                        'عشان الرفع الكبير يكمل وانت في تطبيق تاني، الكاشير بيظهر إشعار صغير «جاري المزامنة» وبيختفي أول ما يخلص. اضغط «تمام» وبعدين «سماح».'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.of(c).pop(),
+                          child: const Text('تمام'))
+                    ],
                   )));
           await Native.askNotif();
         }
@@ -106,13 +160,25 @@ class Sync {
       await Native.startSync('جاري مزامنة ${pending.value} عملية');
     } catch (_) {}
   }
-  static const pkOf = {'shifts': 'shift_id', 'admin_received_days': 'business_date'};
-  static const syncTables = [
-    'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
-    'customers', 'categories', 'tables_config', 'suppliers', 'supplier_invoices', 'supplier_payments', 'shifts', 'salaries',
-    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders',
-    'users', 'settings'
-  ];
+
+  static const pkOf = {
+    'shifts': 'shift_id',
+    'admin_received_days': 'business_date'
+  };
+  static const syncTables = Db.syncedTables;
+
+  // Older schemas get a per-table full read, never disabling cursors for other tables.
+  // These two legacy server columns are text, not timestamptz. Their
+  // 30 rows use a full, primary-key-ordered read to avoid timestamp coercion.
+  static final _unstamped = <String>{'categories', 'settings'};
+  static const _pageSize = 500;
+  // PostgreSQL now() is the transaction start. Re-read a small boundary window
+  // so short in-flight transactions and equal timestamps cannot hide changes.
+  static const _overlap = Duration(minutes: 2);
+
+  /// Set when two open shifts exist after a pull: shown on the home screen, never silently ignored.
+  static final conflict = ValueNotifier<String>('');
+
   /// Added after the first server setup: if the server table is missing these are skipped instead of failing the whole sync.
   static const optionalTables = {'users', 'settings'};
 
@@ -170,10 +236,14 @@ class Sync {
         netReason = '';
         return true;
       } on SocketException catch (e) {
-        final s = e.message.toLowerCase() + '${e.osError?.message}'.toLowerCase();
-        netReason = s.contains('lookup') || s.contains('resolve') ? 'مفيش وصول للسيرفر (مشكلة DNS أو شبكة)' : 'مفيش اتصال بالإنترنت';
+        final s =
+            e.message.toLowerCase() + '${e.osError?.message}'.toLowerCase();
+        netReason = s.contains('lookup') || s.contains('resolve')
+            ? 'مفيش وصول للسيرفر (مشكلة DNS أو شبكة)'
+            : 'مفيش اتصال بالإنترنت';
       } on HandshakeException {
-        netReason = 'الاتصال الآمن بالسيرفر فشل (تاريخ التليفون أو شبكة بتعترض)';
+        netReason =
+            'الاتصال الآمن بالسيرفر فشل (تاريخ التليفون أو شبكة بتعترض)';
       } on TimeoutException {
         netReason = 'الشبكة بطيئة أوي والسيرفر مردش';
       } catch (_) {
@@ -195,11 +265,14 @@ class Sync {
 
   static Future<void> refreshPending() async {
     final skip = _missingTables.map((e) => "'$e'").join(',');
-    final n = await Db.one('SELECT COUNT(*) n FROM sync_queue WHERE done=0${skip.isEmpty ? '' : ' AND tbl NOT IN ($skip)'}');
+    final n = await Db.one(
+        'SELECT COUNT(*) n FROM sync_queue WHERE done=0${skip.isEmpty ? '' : ' AND tbl NOT IN ($skip)'}');
     pending.value = int0(n?['n']);
   }
 
-  static Future<Map<String, dynamic>> _req(String method, String url, String key, [Object? body, Map<String, String>? extra]) async {
+  static Future<Map<String, dynamic>> _req(
+      String method, String url, String key,
+      [Object? body, Map<String, String>? extra]) async {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final r = await c.openUrl(method, Uri.parse(url));
@@ -215,25 +288,36 @@ class Sync {
       extra?.forEach(r.headers.set);
       if (body != null) r.add(utf8.encode(jsonEncode(body)));
       final res = await r.close().timeout(const Duration(seconds: 60));
-      final txt = await res.transform(utf8.decoder).join();
-      return {'code': res.statusCode, 'body': txt};
+      final txt = await res
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 60));
+      return {
+        'code': res.statusCode,
+        'body': txt,
+        'date': res.headers.value('date')
+      };
     } finally {
       c.close();
     }
   }
 
   /// Live connection test: returns a human readable result (also used by the settings page).
-  static Future<String> test() async {
+  static Future<String> test({bool checkNetwork = true}) async {
     final conf = await cfg();
     if (conf == null) return 'مفيش رابط أو مفتاح Supabase';
-    if (!await hasNet()) return netReason.isEmpty ? 'مفيش إنترنت' : netReason;
+    if (checkNetwork && !await hasNet())
+      return netReason.isEmpty ? 'مفيش إنترنت' : netReason;
     try {
-      final r = await _req('GET', '${conf.$1}/rest/v1/items?select=*&limit=1', conf.$2);
+      final r = await _req(
+          'GET', '${conf.$1}/rest/v1/items?select=*&limit=1', conf.$2);
       final code = r['code'] as int;
       if (code < 300) return 'OK: متصل بـ Supabase والجداول موجودة';
       final body = '${r['body']}';
-      if (body.contains('PGRST205') || code == 404) return 'متصل بـ Supabase بس الجداول لسه مش متظبطة على السيرفر. متعملش حاجة، بلّغني وأنا أظبطها';
-      if (code == 401 || code == 403) return 'المفتاح مرفوض ($code) أو الصلاحيات (RLS) مقفولة: $body';
+      if (body.contains('PGRST205') || code == 404)
+        return 'متصل بـ Supabase بس الجداول لسه مش متظبطة على السيرفر. متعملش حاجة، بلّغني وأنا أظبطها';
+      if (code == 401 || code == 403)
+        return 'المفتاح مرفوض ($code) أو الصلاحيات (RLS) مقفولة: $body';
       return 'خطأ $code: $body';
     } catch (e) {
       return 'فشل الاتصال: $e';
@@ -241,7 +325,8 @@ class Sync {
   }
 
   static final _missingTables = <String>{};
-  static bool _tableMissing(Map<String, dynamic> r) => (r['code'] as int) == 404 || '${r['body']}'.contains('PGRST205');
+  static bool _tableMissing(Map<String, dynamic> r) =>
+      (r['code'] as int) == 404 || '${r['body']}'.contains('PGRST205');
   static DateTime? _lastPull;
   static DateTime _bump = DateTime(2000);
   static Future<void> run({bool force = false}) async {
@@ -264,7 +349,7 @@ class Sync {
         return;
       }
       // Check the server is really reachable and the tables exist (never show "online" blindly).
-      final t0 = await test();
+      final t0 = await test(checkNetwork: false);
       if (!t0.startsWith('OK')) {
         lastError = t0;
         status.value = 'error';
@@ -274,6 +359,25 @@ class Sync {
       // so a second phone can never push old rows over newer server rows).
       await _autoInitialUpload();
       failedTables.clear();
+      try {
+        await _repairNullDaily(conf);
+      } catch (err) {
+        failedTables['daily_consumption'] = _why(err);
+        lastError = 'daily_consumption: $err';
+      }
+      // Order he set on 2026-12-04: pull first, then push. A pull never overwrites a row that is still queued locally.
+      if (force ||
+          _lastPull == null ||
+          DateTime.now().difference(_lastPull!).inMinutes >= 3) {
+        _pulling = true;
+        try {
+          await _pull(conf);
+        } finally {
+          _pulling = false;
+        }
+        if (failedTables.isEmpty) _lastPull = DateTime.now();
+      }
+      await refreshPending();
       var madeProgress = false;
       for (var i = 0; i < 400 && pending.value > 0; i++) {
         status.value = 'syncing';
@@ -282,20 +386,16 @@ class Sync {
         if (!p) break;
         madeProgress = true;
       }
-      if (force || _lastPull == null || DateTime.now().difference(_lastPull!).inMinutes >= 3) {
-        _pulling = true;
-        try {
-          await _pull(conf);
-        } finally {
-          _pulling = false;
-        }
-        _lastPull = DateTime.now();
-      }
       await Db.d.rawDelete('DELETE FROM sync_queue WHERE done=1');
       await refreshPending();
+      final heldDaily = int0((await Db.one('SELECT COUNT(*) n FROM daily_consumption WHERE id IS NULL'))?['n']);
+      if (heldDaily > 0) {
+        failedTables.putIfAbsent('daily_consumption', () => 'فيه $heldDaily صف محتاجين مراجعة');
+      }
       lastSync = DateTime.now();
       final transient = {'الاتصال ضعيف', 'السيرفر مشغول'};
-      if (failedTables.isNotEmpty && failedTables.values.every(transient.contains)) {
+      if (failedTables.isNotEmpty &&
+          failedTables.values.every(transient.contains)) {
         // Network hiccup (e.g. Android paused the app): not a real error, not "no internet". Retry on the next tick.
         failedTables.clear();
         status.value = 'syncing';
@@ -305,12 +405,18 @@ class Sync {
         lastError = '';
         status.value = pending.value > 0 ? 'syncing' : 'online';
         // Only come back quickly when something moved; never hammer the server on a stuck queue.
-        if (pending.value > 0 && madeProgress) Future.delayed(const Duration(seconds: 1), run);
+        if (pending.value > 0 && madeProgress)
+          Future.delayed(const Duration(seconds: 1), run);
       }
     } catch (e) {
       lastError = '$e';
       final s = '$e';
-      final net = e is SocketException || e is TimeoutException || e is HandshakeException || e is HttpException || s.contains('Connection') || s.contains('Socket');
+      final net = e is SocketException ||
+          e is TimeoutException ||
+          e is HandshakeException ||
+          e is HttpException ||
+          s.contains('Connection') ||
+          s.contains('Socket');
       status.value = net ? 'syncing' : 'error';
     } finally {
       _busy = false;
@@ -327,7 +433,12 @@ class Sync {
 
   /// Drops any old test sign-in kept by earlier builds, so requests use the key only.
   static Future<void> loadAuth() async {
-    for (final k in ['sb_access_token', 'sb_refresh_token', 'sb_expiry', 'sb_user_email']) {
+    for (final k in [
+      'sb_access_token',
+      'sb_refresh_token',
+      'sb_expiry',
+      'sb_user_email'
+    ]) {
       await Db.setKv(k, '');
     }
   }
@@ -339,107 +450,524 @@ class Sync {
 
   static String _why(Object err) {
     final s = '$err';
-    if (s.contains('22P02') || s.contains('invalid input syntax')) return 'نوع عمود مش متوافق على السيرفر';
-    if (s.contains('42501') || s.contains(' 401') || s.contains(' 403')) return 'صلاحيات السيرفر مش مفتوحة';
-    if (s.contains('23502') || s.contains('PGRST204') || s.contains('42703')) return 'عمود ناقص على السيرفر';
-    if (s.contains('PGRST205') || s.contains(' 404')) return 'الجدول مش موجود على السيرفر';
+    if (s.contains('consumption') || s.contains('Consumption')) return 'استهلاك محتاج مراجعة عشان البيانات متتكررش';
+    if (s.contains('22P02') || s.contains('invalid input syntax'))
+      return 'نوع عمود مش متوافق على السيرفر';
+    if (s.contains('42501') || s.contains(' 401') || s.contains(' 403'))
+      return 'صلاحيات السيرفر مش مفتوحة';
+    if (s.contains('23502') || s.contains('PGRST204') || s.contains('42703'))
+      return 'عمود ناقص على السيرفر';
+    if (s.contains('PGRST205') || s.contains(' 404'))
+      return 'الجدول مش موجود على السيرفر';
     if (RegExp(r' 5\d\d').hasMatch(s)) return 'السيرفر مشغول';
     if (s.contains('Socket') || s.contains('Timeout')) return 'الاتصال ضعيف';
     return 'خطأ غير متوقع';
   }
 
+  static Future<List> _dailyMatch((String, String) conf, Object date, Object material) async {
+    final r = await _req('GET', _rest(conf, 'daily_consumption', {
+      'select':'id,date,material,total,updated_at', 'date':'eq.$date', 'material':'eq.$material', 'limit':'2',
+    }), conf.$2);
+    if ((r['code'] as int) >= 300) throw _SyncReadError('daily_consumption', r);
+    return jsonDecode(r['body'] as String) as List;
+  }
+
+  static Future<void> _repairNullDaily((String, String) conf) async {
+    final rows = await Db.q('SELECT rowid,date,material FROM daily_consumption WHERE id IS NULL');
+    var held = 0;
+    for (final row in rows) {
+      final date = row['date'];
+      final material = row['material'];
+      if (date is! String || DateTime.tryParse(date) == null || material is! String || material.trim().isEmpty ||
+          (await _dailyMatch(conf, date, material)).isNotEmpty || !await Db.repairDailyRow(row['rowid'] as int, date, material)) {
+        held++;
+      }
+    }
+    if (held != 0) {
+      // Do not block other already-repaired rows from uploading in this run.
+      lastError = '$held local consumption rows need reconciliation';
+    }
+  }
+
+  static Future<Object?> _pushDaily((String, String) conf, Map<String, Object?> row) async {
+    final id = row['id']!;
+    final matches = await _dailyMatch(conf, row['date']!, row['material']!);
+    final base = await Db.one('SELECT server_stamp FROM daily_sync_baseline WHERE id=?', [id]);
+    final baseline = base?['server_stamp'];
+    final old = matches.length == 1 ? matches.single as Map : null;
+    final currentStamp = _stamp(old?['updated_at']);
+    // Identical rows are safe to acknowledge, including a retry after a lost response.
+    if (old != null && '$id' == '${old['id']}' && row['total'] == old['total']) return old['updated_at'];
+    final r = matches.isEmpty && baseline == null
+        ? await _req('POST', _rest(conf, 'daily_consumption', {'select':'id,updated_at'}), conf.$2, [row], {'Prefer':'return=representation'})
+        : old != null && '$id' == '${old['id']}' && _stamp(baseline) != null && _stamp(baseline) == currentStamp
+            ? await _req('PATCH', _rest(conf, 'daily_consumption', {'select':'id,updated_at','id':'eq.$id','updated_at':'eq.${old['updated_at']}'}), conf.$2, row, {'Prefer':'return=representation'})
+            : throw StateError('Daily consumption changed on another phone; local work is held for review');
+    if ((r['code'] as int) >= 300) {
+      throw StateError('Consumption write not accepted: ${r['code']} ${r['body']}');
+    }
+    final saved = jsonDecode(r['body'] as String) as List;
+    if (saved.isEmpty) {
+      throw StateError('Consumption write not accepted: ${r['code']} ${r['body']}');
+    }
+    return (saved.single as Map)['updated_at'];
+  }
+
   /// Pushes each table on its own. Returns true if at least one table made progress.
   static Future<bool> _push((String, String) conf) async {
     var progress = false;
-    final tabs = [for (final r in await Db.q('SELECT DISTINCT tbl FROM sync_queue WHERE done=0')) '${r['tbl']}'];
+    final tabs = [
+      for (final r
+          in await Db.q('SELECT DISTINCT tbl FROM sync_queue WHERE done=0'))
+        '${r['tbl']}'
+    ];
     for (final tb in tabs) {
       if (failedTables.containsKey(tb)) continue;
-      final rows = await Db.q('SELECT * FROM sync_queue WHERE done=0 AND tbl=? ORDER BY id LIMIT 400', [tb]);
+      final rows = await Db.q(
+          'SELECT * FROM sync_queue WHERE done=0 AND tbl=? ORDER BY id LIMIT 400',
+          [tb]);
       final byTable = <String, List<Map<String, Object?>>>{tb: rows};
       for (final e in byTable.entries) {
-      final t = e.key;
-      try {
-      if (!syncTables.contains(t)) {
-        await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE tbl=?', [t]);
-        continue;
-      }
-      if (optionalTables.contains(t) && _missingTables.contains(t)) {
-        continue; // server table not created yet: keep rows queued
-      }
-      final pk = pkOf[t] ?? 'id';
-      final ups = <String>{}, dels = <String>[];
-      for (final q in e.value) {
-        if (q['op'] == 'delete') {
-          dels.add('${q['row_id']}');
-        } else {
-          ups.add('${q['row_id']}');
+        final t = e.key;
+        try {
+          if (!syncTables.contains(t)) {
+            await Db.d
+                .rawUpdate('UPDATE sync_queue SET done=1 WHERE tbl=?', [t]);
+            continue;
+          }
+          if (optionalTables.contains(t) && _missingTables.contains(t)) {
+            continue; // server table not created yet: keep rows queued
+          }
+          final pk = pkOf[t] ?? 'id';
+          final ups = <String>{}, dels = <String>[];
+          for (final q in e.value) {
+            if (q['op'] == 'delete') {
+              dels.add('${q['row_id']}');
+            } else {
+              ups.add('${q['row_id']}');
+            }
+          }
+          for (final id in dels) {
+            // Publish a tombstone only after the delete succeeds.
+            final r = await _req(
+                'DELETE',
+                '${conf.$1}/rest/v1/$t?$pk=eq.${Uri.encodeComponent(id)}',
+                conf.$2);
+            if ((r['code'] as int) >= 300)
+              throw 'DELETE $t: ${r['code']} ${r['body']}';
+            // A failed tombstone write leaves this delete queued. Deleting a row
+            // already gone is safe on retry. Use server time, never the phone clock.
+            final at =
+                HttpDate.parse(r['date'] as String).toUtc().toIso8601String();
+            final tomb = await _req(
+                'POST',
+                '${conf.$1}/rest/v1/tombstones?on_conflict=tbl,row_id',
+                conf.$2, [
+              {'tbl': t, 'row_id': id, 'at': at}
+            ], {
+              'Prefer': 'resolution=merge-duplicates,return=minimal'
+            });
+            if ((tomb['code'] as int) >= 300)
+              throw 'POST tombstones: ${tomb['code']} ${tomb['body']}';
+          }
+          final data = <Map<String, Object?>>[];
+          for (final id in ups) {
+            final row = await Db.one('SELECT * FROM "$t" WHERE "$pk"=?', [id]);
+            if (row == null) {
+              if (t == 'daily_consumption') throw StateError('Missing local consumption ID');
+              continue;
+            }
+            final copy = Map<String, Object?>.of(row)..remove('kitchen_sent');
+            copy.remove('updated_at'); // the server trigger owns this timestamp
+            data.add(copy);
+          }
+          final confirmed = <String,Object?>{};
+          if (t == 'daily_consumption') {
+            for (final row in data) {
+              confirmed['${row['id']}'] = await _pushDaily(conf, row);
+            }
+          } else for (var i = 0; i < data.length; i += 200) {
+            final chunk =
+                data.sublist(i, i + 200 > data.length ? data.length : i + 200);
+            final r = await _req(
+                'POST',
+                '${conf.$1}/rest/v1/$t?on_conflict=$pk',
+                conf.$2,
+                chunk,
+                {'Prefer': 'resolution=merge-duplicates,return=minimal'});
+            if (optionalTables.contains(t) && _tableMissing(r)) {
+              _missingTables.add(t);
+              throw 'POST $t: ${r['code']} ${r['body']}'; // keep the queue intact
+            }
+            if ((r['code'] as int) >= 300)
+              throw 'POST $t: ${r['code']} ${r['body']}';
+          }
+          await Db.d.transaction((tx) async {
+            for (final q in e.value) {
+              final n = await tx.rawUpdate('UPDATE sync_queue SET done=1 WHERE id=?', [q['id']]);
+              if (t == 'daily_consumption' && q['op'] == 'upsert') {
+                final id = '${q['row_id']}';
+                final stamp = confirmed[id];
+                if (n == 1) {
+                  await tx.delete('daily_sync_baseline', where:'id=?', whereArgs:[id]);
+                  if (stamp != null) await tx.update('daily_consumption', {'updated_at':stamp}, where:'id=?',whereArgs:[id]);
+                } else if (stamp != null) {
+                  await tx.update('daily_sync_baseline', {'server_stamp':stamp}, where:'id=?',whereArgs:[id]);
+                }
+              }
+            }
+          });
+          progress = true;
+        } catch (err) {
+          failedTables[t] = _why(err);
+          lastError = '$t: $err';
         }
-      }
-      for (final id in dels) {
-        final r = await _req('DELETE', '${conf.$1}/rest/v1/$t?$pk=eq.${Uri.encodeComponent(id)}', conf.$2);
-        if ((r['code'] as int) >= 300) throw 'DELETE $t: ${r['code']} ${r['body']}';
-      }
-      final data = <Map<String, Object?>>[];
-      for (final id in ups) {
-        final row = await Db.one('SELECT * FROM "$t" WHERE "$pk"=?', [id]);
-        if (row != null) data.add(Map<String, Object?>.of(row)..remove('kitchen_sent'));
-      }
-      for (var i = 0; i < data.length; i += 200) {
-        final chunk = data.sublist(i, i + 200 > data.length ? data.length : i + 200);
-        final r = await _req('POST', '${conf.$1}/rest/v1/$t?on_conflict=$pk', conf.$2, chunk, {'Prefer': 'resolution=merge-duplicates,return=minimal'});
-        if (optionalTables.contains(t) && _tableMissing(r)) {
-          _missingTables.add(t);
-          break;
-        }
-        if ((r['code'] as int) >= 300) throw 'POST $t: ${r['code']} ${r['body']}';
-      }
-      for (final q in e.value) {
-        await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE id=?', [q['id']]);
-      }
-      progress = true;
-      } catch (err) {
-        failedTables[t] = _why(err);
-        lastError = '$t: $err';
-      }
       }
     }
     return progress;
   }
 
-  /// Download rows other devices added/changed. Local unsynced rows always win; deletes are not pulled.
-  static Future<void> _pull((String, String) conf) async {
-    for (final t in syncTables) {
-      try {
-      final pk = pkOf[t] ?? 'id';
-      final cols = {for (final c in await Db.q('PRAGMA table_info("$t")')) '${c['name']}'};
-      if (cols.isEmpty) continue;
-      final locked = {for (final r in await Db.q('SELECT DISTINCT row_id FROM sync_queue WHERE done=0 AND tbl=?', [t])) '${r['row_id']}'};
-      var off = 0;
-      while (true) {
-        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=*&order=$pk.asc&limit=1000&offset=$off', conf.$2);
-        if (optionalTables.contains(t) && _tableMissing(r)) {
-          _missingTables.add(t);
-          break;
-        }
-        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
-        final list = jsonDecode('${r['body']}') as List;
-        final batch = Db.d.batch();
-        for (final raw in list) {
-          final m = raw as Map;
-          if (locked.contains('${m[pk]}')) continue;
-          final row = <String, Object?>{for (final e in m.entries) if (cols.contains('${e.key}')) '${e.key}': e.value is bool ? ((e.value as bool) ? 1 : 0) : (e.value is Map || e.value is List ? jsonEncode(e.value) : e.value)};
-          batch.insert(t, row, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
-        await batch.commit(noResult: true);
-        if (list.length < 1000) break;
-        off += 1000;
-      }
-      } catch (err) {
-        failedTables.putIfAbsent(t, () => _why(err));
-        lastError = '$t: $err';
-      }
+  static final _timestamp = RegExp(
+      r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$');
+  static DateTime? _stamp(Object? value) {
+    if (value is! String || !_timestamp.hasMatch(value)) return null;
+    final time = DateTime.tryParse(value)?.toUtc();
+    if (time == null || time.year < 1970) return null;
+    return time;
+  }
+
+  // Version + project namespace discard unsafe cursors from older builds and
+  // prevent switching projects from hiding rows on the new server.
+  static String _cursorKey((String, String) conf, String t) =>
+      'sync_v101:${conf.$1}:$t';
+  static Future<(DateTime?, DateTime?)> _cursor((String, String) conf, String t) async {
+    try {
+      final encoded = await Db.kv(_cursorKey(conf, t));
+      if (encoded == null) return (null, null);
+      final data = jsonDecode(encoded) as Map;
+      final seen = _stamp(data['seen']);
+      final checked = _stamp(data['checked']);
+      final now = DateTime.now().toUtc();
+      if (checked == null || checked.isAfter(now) || checked.toIso8601String() != data['checked'] ||
+          (data['seen'] != null && (seen == null || seen.isAfter(now) || seen.toIso8601String() != data['seen']))) return (null, null);
+      return (seen, checked);
+    } catch (_) {
+      return (null, null);
     }
-    _bump = DateTime.now();
+  }
+
+  static Map<String, Object?> _rowOf(Map m, Set<String> cols) =>
+      <String, Object?>{
+        for (final e in m.entries)
+          if (cols.contains('${e.key}'))
+            '${e.key}': e.value is bool
+                ? ((e.value as bool) ? 1 : 0)
+                : (e.value is Map || e.value is List
+                    ? jsonEncode(e.value)
+                    : e.value)
+      };
+
+  static String _rest(
+          (String, String) conf, String table, Map<String, String> params) =>
+      Uri.parse('${conf.$1}/rest/v1/$table')
+          .replace(queryParameters: params)
+          .toString();
+
+  // Quote scalar values inside PostgREST boolean expressions. Uri encodes the
+  // resulting query parameter, including commas/parentheses in actual IDs.
+  static String _literal(Object value) => jsonEncode('$value');
+
+  static Future<int> _localSyncCount() async {
+    var count = 0;
+    for (final t in syncTables) {
+      count += int0((await Db.one('SELECT COUNT(*) n FROM "$t"'))?['n']);
+    }
+    return count;
+  }
+
+  static Future<int> _pull((String, String) conf, {bool first = false, int? expected}) async {
+    var loaded = first ? await _localSyncCount() : 0;
+    var table = '';
+    void report([int rows = 0]) {
+      loaded += rows;
+      pullProgress.value = PullProgress(table, loaded, expected);
+    }
+    try {
+      for (final t in syncTables) {
+        if (_missingTables.contains(t) && !first) continue;
+        table = t;
+        report();
+        try {
+          await _pullTable(conf, t, (applied, added) => report(first ? added : applied));
+        } catch (err) {
+          failedTables[t] = _why(err);
+          lastError = '$t: $err';
+        }
+      }
+      table = 'tombstones';
+      report();
+      try {
+        await _pullFeed(conf, table, 'at', const ['tbl', 'row_id'], (applied, net) => report(first ? net : applied));
+      } catch (err) {
+        failedTables[table] = _why(err);
+        lastError = '$table: $err';
+      }
+      if (first && failedTables.isNotEmpty) throw StateError(lastError);
+      await _checkOpenShifts();
+      _bump = DateTime.now();
+      Db.changes.value++;
+      return first ? await _localSyncCount() : loaded;
+    } finally {
+      pullProgress.value = null;
+    }
+  }
+
+  static Future<void> _pullTable((String, String) conf, String t, void Function(int, int) onPage) async {
+    final pk = pkOf[t] ?? 'id';
+    if (_unstamped.contains(t)) {
+      await _pullFeed(conf, t, null, [pk], onPage);
+      return;
+    }
+    try {
+      await _pullFeed(conf, t, 'updated_at', [pk], onPage);
+    } on _SyncReadError catch (e) {
+      if (optionalTables.contains(t) && _tableMissing(e.response)) {
+        _missingTables.add(t);
+        rethrow;
+      }
+      if (!e.toString().contains('42703') ||
+          !e.toString().contains('updated_at')) rethrow;
+      await _pullFeed(conf, t, null, [pk], onPage);
+      _unstamped.add(t);
+    }
+  }
+
+  static Future<void> _pullFeed((String, String) conf, String t,
+      String? timeCol, List<String> keys, void Function(int, int) onPage) async {
+    final isTomb = t == 'tombstones';
+    final order = [if (timeCol != null) timeCol, ...keys];
+    final cols = {
+      for (final c in await Db.q('PRAGMA table_info("$t")')) '${c['name']}'
+    };
+    if (cols.isEmpty) throw StateError('Local table missing: $t');
+    final (start, time) = timeCol == null ? (null, null) : await _cursor(conf, t);
+    var newest = start;
+    // A successful sweep also moves the safe replay window forward when
+    // no rows changed. Use the first response's server time, not the phone time.
+    final lowerBound = time?.subtract(_overlap);
+    DateTime? checked;
+    List<Object>? after;
+    var deferred = false;
+    while (true) {
+      final filters = <String, String>{
+        'select': isTomb ? 'tbl,row_id,at' : '*',
+        'order': order.map((c) => '$c.asc').join(','),
+        'limit': '$_pageSize',
+        if (lowerBound != null && timeCol != null) timeCol: 'gte.${lowerBound.toIso8601String()}',
+      };
+      final position = after;
+      if (position != null) {
+        filters['or'] = '(${[
+          for (var i = 0; i < order.length; i++)
+            if (i == 0)
+              '${order[i]}.gt.${_literal(position[i])}'
+            else
+              'and(${[
+                for (var j = 0; j < i; j++)
+                  '${order[j]}.eq.${_literal(position[j])}',
+                '${order[i]}.gt.${_literal(position[i])}'
+              ].join(',')})'
+        ].join(',')})';
+      }
+      final r = await _req('GET', _rest(conf, t, filters), conf.$2);
+      if ((r['code'] as int) >= 300) throw _SyncReadError(t, r);
+      checked ??= r['date'] is String ? HttpDate.parse(r['date'] as String).toUtc() : null;
+      final list = jsonDecode(r['body'] as String) as List;
+      if (list.isEmpty) break;
+      final values = <Map>[];
+      for (final raw in list) {
+        final m = raw as Map;
+        if (order.any((k) => m[k] is! String && m[k] is! num))
+          throw StateError('Missing sync position for $t');
+        if (timeCol != null) {
+          final stamp = _stamp(m[timeCol]);
+          if (stamp == null) throw StateError('Invalid server timestamp in $t');
+          if (newest == null || stamp.isAfter(newest)) newest = stamp;
+        }
+        if (isTomb) {
+          final target = '${m['tbl']}';
+          if (!syncTables.contains(target)) continue;
+          final pk = pkOf[target] ?? 'id';
+          final id = '${m['row_id']}';
+          // An old delete must never remove a row that was recreated. There is
+          // no atomic change feed, so confirm absence for a local candidate.
+          if (await Db.one('SELECT 1 FROM "$target" WHERE "$pk"=?', [id]) ==
+              null) continue;
+          final exists = await _req(
+              'GET',
+              _rest(conf, target, {'select': pk, pk: 'eq.$id', 'limit': '1'}),
+              conf.$2);
+          if ((exists['code'] as int) >= 300)
+            throw _SyncReadError(target, exists);
+          if ((jsonDecode(exists['body'] as String) as List).isNotEmpty)
+            continue;
+        }
+        values.add(m);
+      }
+      var rowsApplied = 0, net = 0;
+      await Db.d.transaction((tx) async {
+        for (final m in values) {
+          final dest = isTomb ? '${m['tbl']}' : t;
+          final pk = pkOf[dest] ?? 'id';
+          final id = '${isTomb ? m['row_id'] : m[pk]}';
+          final pending = await tx.rawQuery(
+              'SELECT 1 FROM sync_queue WHERE tbl=? AND row_id=? AND done=0 LIMIT 1',
+              [dest, id]);
+          if (pending.isNotEmpty) {
+            deferred = true;
+            continue;
+          }
+          if (isTomb) {
+            final removed = await tx.delete(dest, where: '"$pk"=?', whereArgs: [id]);
+            rowsApplied += removed;
+            net -= removed;
+          } else {
+            final row = _rowOf(m, cols);
+            // Update in place: REPLACE can cascade deletes and drops fields
+            // that exist only on the phone.
+            row.remove('kitchen_sent');
+            if (dest == 'daily_consumption') {
+              final conflicts = await tx.rawQuery('SELECT id FROM daily_consumption WHERE (date=? AND material=? AND (id IS NULL OR id<>?)) OR (id=? AND (date IS NOT ? OR material IS NOT ?)) LIMIT 1', [row['date'], row['material'], id, id, row['date'], row['material']]);
+              if (conflicts.isNotEmpty) {
+                deferred = true;
+                continue;
+              }
+            }
+            if (dest == 'shifts') {
+              final here = await tx.query(dest, columns: ['updated_at'], where: '"$pk"=?', whereArgs: [id]);
+              final existing = here.isEmpty ? null : _stamp(here.single['updated_at']);
+              final incoming = _stamp(row['updated_at']);
+              if (existing != null && incoming != null && existing.isAfter(incoming)) continue;
+            }
+            final changed =
+                await tx.update(dest, row, where: '"$pk"=?', whereArgs: [id]);
+            if (changed == 0) { await tx.insert(dest, row); net++; }
+            rowsApplied++;
+          }
+        }
+      });
+      if (rowsApplied != 0) onPage(rowsApplied, net);
+      final next = [for (final k in order) (list.last as Map)[k] as Object];
+      if (after != null &&
+          order.asMap().keys.every((i) => next[i] == after![i])) {
+        throw StateError('Server paging did not advance for $t');
+      }
+      after = next;
+      // Ask until the server returns zero: its max-rows setting may be below _pageSize.
+    }
+    if (!deferred && checked != null && timeCol != null) {
+      await Db.setKv(_cursorKey(conf, t), jsonEncode({'seen': newest?.toIso8601String(), 'checked': checked.toIso8601String()}));
+    }
+  }
+
+  /// After a pull: more than one open shift means the phones disagreed (opened while offline). Never silent.
+  static Future<void> _checkOpenShifts() async {
+    try {
+      final rows = await Db.q(
+          "SELECT shift_id, cashier_name FROM shifts WHERE status='open' ORDER BY start_time DESC");
+      if (rows.length > 1) {
+        conflict.value =
+            'فيه ${rows.length} ورديات مفتوحة: ${rows.map((e) => '${e['cashier_name']}').join(' و ')}. اقفل الزيادة.';
+      } else {
+        conflict.value = '';
+      }
+    } catch (_) {}
+  }
+
+  static bool _changingShift = false;
+
+  static bool _shiftConflict(Map<String, dynamic> r) {
+    try {
+      final body = jsonDecode(r['body'] as String) as Map;
+      return body['code'] == '23505' && '${body['message']}'.contains('shifts_one_open_idx');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Make the authoritative change on the server first, without waiting for
+  /// a pull/push of the other 26 tables. Never open locally while offline.
+  static Future<String?> changeShift(Map<String, Object?> fields, {required bool opening}) async {
+    if (_changingShift) return 'فيه طلب وردية شغال دلوقتي.';
+    _changingShift = true;
+    try {
+      final conf = await cfg();
+      if (conf == null) return 'اتصال المزامنة مش متظبط.';
+      final id = '${fields['shift_id']}';
+      final body = Map<String, Object?>.from(fields);
+      if (!opening) body.remove('shift_id');
+      final r = await _req(
+        opening ? 'POST' : 'PATCH',
+        _rest(conf, 'shifts', opening ? {'select': '*'} : {'shift_id': 'eq.$id', 'status': 'eq.open', 'select': '*'}),
+        conf.$2, body, {'Prefer': 'return=representation'},
+      );
+      if (opening && _shiftConflict(r)) {
+        final open = await _refreshOpenShift(conf);
+        return open == null
+            ? 'كانت فيه وردية مفتوحة على جهاز تاني. راجع حالة الوردية وحاول تاني.'
+            : 'فيه وردية مفتوحة على جهاز تاني باسم ${open['cashier_name']}.';
+      }
+      if ((r['code'] as int) >= 300) return 'السيرفر ماقبلش طلب الوردية. حالة الوردية ماتغيرتش على التليفون.';
+      final rows = jsonDecode(r['body'] as String) as List;
+      if (rows.isEmpty) {
+        final check = await _req('GET', _rest(conf, 'shifts', {'shift_id': 'eq.$id', 'select': '*', 'limit': '1'}), conf.$2);
+        if ((check['code'] as int) < 300) {
+          final current = jsonDecode(check['body'] as String) as List;
+          if (current.isNotEmpty) await _saveShift(current.single as Map);
+        }
+        await _refreshOpenShift(conf);
+        return 'الوردية اتغيرت على جهاز تاني. راجع حالتها الحالية.';
+      }
+      await _saveShift(rows.single as Map);
+      return null;
+    } catch (_) {
+      // The server may have committed before the network dropped. Do not write
+      // or claim success locally; the next targeted pull or sync confirms it.
+      return 'مقدرناش نتأكد من نتيجة طلب الوردية. راجع حالة الوردية بعد رجوع الاتصال.';
+    } finally {
+      _changingShift = false;
+      kick();
+    }
+  }
+
+  static Future<Map?> _refreshOpenShift((String, String) conf) async {
+    final r = await _req('GET', _rest(conf, 'shifts', {'select': '*', 'status': 'eq.open', 'limit': '1'}), conf.$2);
+    if ((r['code'] as int) >= 300) return null;
+    final list = jsonDecode(r['body'] as String) as List;
+    if (list.isEmpty) return null;
+    final row = list.single as Map;
+    await _saveShift(row);
+    return row;
+  }
+
+  static Future<void> _saveShift(Map raw) async {
+    final cols = {for (final c in await Db.q('PRAGMA table_info(shifts)')) '${c['name']}'};
+    final row = _rowOf(raw, cols);
+    await Db.d.transaction((tx) async {
+      final id = '${row['shift_id']}';
+      final queued = await tx.rawQuery("SELECT 1 FROM sync_queue WHERE tbl='shifts' AND row_id=? AND done=0 LIMIT 1", [id]);
+      if (queued.isNotEmpty) throw StateError('Shift has pending local work');
+      final local = await tx.query('shifts', columns: ['updated_at'], where: 'shift_id=?', whereArgs: [id]);
+      if (local.isNotEmpty) {
+        final prev = _stamp(local.single['updated_at']);
+        final next = _stamp(row['updated_at']);
+        if (prev != null && next != null && prev.isAfter(next)) return;
+        await tx.update('shifts', row, where: 'shift_id=?', whereArgs: [id]);
+      } else {
+        await tx.insert('shifts', row);
+      }
+    });
+    await Session.loadShift();
     Db.changes.value++;
   }
 
@@ -463,6 +991,34 @@ class Sync {
     if (conf == null) throw 'حط رابط المشروع والمفتاح الأول';
     final out = <String, List<String>>{};
     for (final t in syncTables) {
+      if (t == 'daily_consumption') {
+        final remote = <(Object?,Object?), Object?>{};
+        Object? after;
+        while (true) {
+          final r = await _req('GET', _rest(conf,t,{'select':'id,date,material','order':'id.asc','limit':'1000',if(after!=null)'id':'gt.$after'}), conf.$2);
+          if ((r['code'] as int) >= 300) throw _SyncReadError(t,r);
+          final page = jsonDecode(r['body'] as String) as List;
+          if (page.isEmpty) break;
+          for (final raw in page) {
+            final row = raw as Map;
+            final k = (row['date'], row['material']);
+            if (remote.containsKey(k)) throw StateError('Ambiguous server consumption rows');
+            remote[k] = row['id'];
+          }
+          final next = (page.last as Map)['id'];
+          if (next == null || next == after) throw StateError('Daily consumption comparison did not advance');
+          after = next;
+        }
+        final seen = <(Object?,Object?)>{};
+        final miss = <String>[];
+        for(final l in await Db.q('SELECT id,date,material FROM daily_consumption')) {
+          final k = (l['date'],l['material']);
+          if (k.$1 == null || k.$2 == null || !seen.add(k) || l['id'] == null) throw StateError('Unresolved local consumption rows; upload cancelled');
+          if (!remote.containsKey(k)) miss.add('${l['id']}');
+        }
+        if (miss.isNotEmpty) out[t] = miss;
+        continue;
+      }
       final pk = pkOf[t] ?? 'id';
       List<Map<String, Object?>> local;
       try {
@@ -475,12 +1031,16 @@ class Sync {
       var off = 0;
       var skip = false;
       while (true) {
-        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+        final r = await _req(
+            'GET',
+            '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off',
+            conf.$2);
         if (optionalTables.contains(t) && _tableMissing(r)) {
           skip = true;
           break;
         }
-        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
+        if ((r['code'] as int) >= 300)
+          throw 'GET $t: ${r['code']} ${r['body']}';
         final list = jsonDecode('${r['body']}') as List;
         for (final e in list) {
           remote.add('${(e as Map)[pk]}');
@@ -489,7 +1049,10 @@ class Sync {
         off += 1000;
       }
       if (skip) continue;
-      final miss = [for (final l in local) if (!remote.contains('${l['k']}')) '${l['k']}'];
+      final miss = [
+        for (final l in local)
+          if (!remote.contains('${l['k']}')) '${l['k']}'
+      ];
       if (miss.isNotEmpty) out[t] = miss;
     }
     return out;
@@ -501,7 +1064,13 @@ class Sync {
     final now = ts(DateTime.now());
     for (final e in rows.entries) {
       for (final id in e.value) {
-        await Db.d.insert('sync_queue', {'tbl': e.key, 'row_id': id, 'op': 'upsert', 'created_at': now, 'done': 0});
+        await Db.d.insert('sync_queue', {
+          'tbl': e.key,
+          'row_id': id,
+          'op': 'upsert',
+          'created_at': now,
+          'done': 0
+        });
         n++;
       }
     }
@@ -515,8 +1084,11 @@ class Sync {
   static Future<void> loadUploadNote() async {
     final n = await Db.kv('initial_upload_rows');
     final st = await Db.kv('initial_upload_done') ?? '';
-    if (st == '1' && n != null && n.isNotEmpty) uploadNote.value = 'اترفع $n صف';
-    if (st == 'server_had_data') uploadNote.value = 'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
+    if (st == '1' && n != null && n.isNotEmpty)
+      uploadNote.value = 'اترفع $n صف';
+    if (st == 'server_had_data')
+      uploadNote.value =
+          'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
   }
 
   static Future<void> _autoInitialUpload() async {
@@ -528,10 +1100,12 @@ class Sync {
       return;
     }
     final remote = await remoteCounts();
-    final remoteBusiness = ['items', 'sales', 'inventory', 'orders'].fold<int>(0, (a, t) => a + (remote[t] ?? 0));
+    final remoteBusiness = ['items', 'sales', 'inventory', 'orders']
+        .fold<int>(0, (a, t) => a + (remote[t] ?? 0));
     if (remoteBusiness > 0) {
       await Db.setKv('initial_upload_done', 'server_had_data');
-      uploadNote.value = 'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
+      uploadNote.value =
+          'السيرفر كان فيه بيانات، نزّلناها ومرفعناش حاجة قديمة فوقها';
       return;
     }
     await queueAll(run_: false);
@@ -543,13 +1117,18 @@ class Sync {
   /// Plain Arabic for the last sync error (never a raw server message on the main line).
   static String plainError() {
     if (failedTables.isNotEmpty) {
-      final parts = [for (final e in failedTables.entries.take(3)) '${e.key} (${e.value})'];
-      final more = failedTables.length > 3 ? ' و${failedTables.length - 3} كمان' : '';
-      return 'فشل رفع جدول: ${parts.join('، ')}$more. باقي الجداول بتكمل عادي.';
+      final parts = [
+        for (final e in failedTables.entries.take(3)) '${e.key} (${e.value})'
+      ];
+      final more =
+          failedTables.length > 3 ? ' و${failedTables.length - 3} كمان' : '';
+      return 'فشلت مزامنة جدول: ${parts.join('، ')}$more. باقي الجداول بتكمل عادي.';
     }
     final e = lastError;
-    if (e.contains('42501') || e.contains('401') || e.contains('403')) return 'السيرفر لسه مش جاهز لاستقبال البيانات (محتاج ملف الـ SQL)';
-    if (e.contains('PGRST205') || e.contains('404')) return 'جداول السيرفر لسه ناقصة (محتاج ملف الـ SQL)';
+    if (e.contains('42501') || e.contains('401') || e.contains('403'))
+      return 'السيرفر لسه مش جاهز لاستقبال البيانات (محتاج ملف الـ SQL)';
+    if (e.contains('PGRST205') || e.contains('404'))
+      return 'جداول السيرفر لسه ناقصة (محتاج ملف الـ SQL)';
     if (e.isEmpty) return 'بيحاول يتصل...';
     return 'في مشكلة في المزامنة، هيحاول تاني لوحده';
   }
@@ -558,25 +1137,32 @@ class Sync {
   static Future<void> ensureDefaults() async {
     const defUrl = 'https://vtzwhrijmtbjapfcezny.supabase.co';
     const defKey = String.fromEnvironment('SUPABASE_KEY');
-    if ((await Db.kv('supabase_url') ?? '').isEmpty) await Db.setKv('supabase_url', defUrl);
-    if ((await Db.kv('supabase_key') ?? '').isEmpty && defKey.isNotEmpty) await Db.setKv('supabase_key', defKey);
+    if ((await Db.kv('supabase_url') ?? '').isEmpty)
+      await Db.setKv('supabase_url', defUrl);
+    if ((await Db.kv('supabase_key') ?? '').isEmpty && defKey.isNotEmpty)
+      await Db.setKv('supabase_key', defKey);
   }
 
   /// Exact number of rows on the server per table (for the first-download preview). Paged by primary key only.
-  static Future<Map<String, int>> remoteCounts() async {
+  static Future<Map<String, int>> remoteCounts({void Function(String)? onTable}) async {
     final conf = await cfg();
     if (conf == null) throw 'حط رابط المشروع والمفتاح الأول';
     final out = <String, int>{};
     for (final t in syncTables) {
+      onTable?.call(t);
       final pk = pkOf[t] ?? 'id';
       var n = 0, off = 0;
       while (true) {
-        final r = await _req('GET', '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off', conf.$2);
+        final r = await _req(
+            'GET',
+            '${conf.$1}/rest/v1/$t?select=$pk&order=$pk.asc&limit=1000&offset=$off',
+            conf.$2);
         if (optionalTables.contains(t) && _tableMissing(r)) {
           _missingTables.add(t);
           break;
         }
-        if ((r['code'] as int) >= 300) throw 'GET $t: ${r['code']} ${r['body']}';
+        if ((r['code'] as int) >= 300)
+          throw 'GET $t: ${r['code']} ${r['body']}';
         final len = (jsonDecode('${r['body']}') as List).length;
         n += len;
         if (len < 1000) break;
@@ -600,19 +1186,33 @@ class Sync {
 
   /// Confirmed first download. Refuses (returns an Arabic message) unless the local database is completely empty,
   /// so existing local data is never overwritten. Returns null on success.
-  static Future<String?> firstDownload() async {
-    if (!await localIsEmpty()) return 'التليفون ده فيه بيانات أصلاً. التحميل الأول بيشتغل على تليفون فاضي بس عشان ميمسحش حاجة.';
+  static Future<String?> firstDownload({int? expected, void Function(int)? onComplete}) async {
+    if (_busy) return 'فيه مزامنة شغالة. جرب بعد ما تخلص.';
     final conf = await cfg();
     if (conf == null) return 'حط رابط المشروع والمفتاح الأول';
+    if (!await localIsEmpty() &&
+        await Db.kv('initial_download_in_progress') != conf.$1) {
+      return 'التليفون ده فيه بيانات أصلاً. التحميل الأول بيشتغل على تليفون فاضي بس عشان ميمسحش حاجة.';
+    }
+    _busy = true;
+    _pulling = true;
+    failedTables.clear();
     try {
-      await _pull(conf);
-      await Db.d.rawUpdate('UPDATE sync_queue SET done=1');
+      await Db.setKv('initial_download_in_progress', conf.$1);
+      final loaded = await _pull(conf, first: true, expected: expected);
       await Db.setKv('initial_download_done', ts(DateTime.now()));
       await Db.setKv('initial_upload_done', 'downloaded');
+      await Db.setKv('initial_download_in_progress', '');
       await refreshPending();
+      _lastPull = DateTime.now();
+      status.value = 'online';
+      onComplete?.call(loaded);
       return null;
     } catch (e) {
       return 'فشل التحميل: $e';
+    } finally {
+      _busy = false;
+      _pulling = false;
     }
   }
 
@@ -621,7 +1221,9 @@ class Sync {
     for (final t in syncTables) {
       final pk = pkOf[t] ?? 'id';
       try {
-        await Db.d.execute('INSERT INTO sync_queue (tbl,row_id,op,created_at,done) SELECT ?, "$pk", \'upsert\', ?, 0 FROM "$t"', [t, ts(DateTime.now())]);
+        await Db.d.execute(
+            'INSERT INTO sync_queue (tbl,row_id,op,created_at,done) SELECT ?, "$pk", \'upsert\', ?, 0 FROM "$t"',
+            [t, ts(DateTime.now())]);
         n++;
       } catch (_) {}
     }
@@ -645,7 +1247,17 @@ class _Life with WidgetsBindingObserver {
 class SyncIcon extends StatelessWidget {
   const SyncIcon({super.key});
   @override
-  Widget build(BuildContext c) => ValueListenableBuilder<String>(
+  Widget build(BuildContext c) => ValueListenableBuilder<PullProgress?>(
+    valueListenable: Sync.pullProgress,
+    builder: (c, pull, idle) {
+      if (pull == null || pull.expected != null) return idle!;
+      return IconButton(
+        tooltip: 'بيزامن ${syncTableLabel(pull.table)} • ${pull.loaded} صف اتراجع',
+        icon: const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: gold)),
+        onPressed: () => toast(c, 'بيزامن ${syncTableLabel(pull.table)} • ${pull.loaded} صف اتراجع'),
+      );
+    },
+    child: ValueListenableBuilder<String>(
         valueListenable: Sync.status,
         builder: (c, s, _) {
           final m = {
@@ -667,7 +1279,8 @@ class SyncIcon extends StatelessWidget {
             ),
           );
         },
-      );
+      ),
+  );
 }
 
 // ---------------- App ----------------
@@ -987,8 +1600,7 @@ class UsersPage extends StatelessWidget {
                 for (final k in sel) {
                   map[k] = true;
                 }
-                await Db.exec('UPDATE users SET role=?, permissions=? WHERE id=?', [role, jsonEncode(map), u['id']]);
-                await Db.queueRow('users', u['id']);
+                await Db.update('users', {'role': role, 'permissions': jsonEncode(map)}, 'id=?', [u['id']]);
                 Navigator.pop(d);
                 if (ctx.mounted) toast(ctx, 'تم حفظ صلاحيات ${u['display_name']}');
               },
@@ -1022,9 +1634,7 @@ class UsersPage extends StatelessWidget {
                         ? '{"view_reports":true,"view_shift_reports":true,"view_expenses":true,"view_salaries":true,"view_suppliers":true,"view_inventory":true,"view_products":true,"view_pos":true,"all":false}'
                         : '{"view_pos":true,"view_sales":true,"view_shift_reports":true,"view_products":true,"view_inventory":true,"view_expenses":true,"add_expenses":true,"view_salaries":true,"add_salaries":true,"all":false}';
                 final nid = newId('u_');
-                await Db.exec('INSERT INTO users (id, username, display_name, password, role, permissions, created_at, status) VALUES (?,?,?,?,?,?,?,?)',
-                    [nid, un, dn, BCrypt.hashpw(pw, BCrypt.gensalt()), role, perm, ts(DateTime.now()), 'active']);
-                await Db.queueRow('users', nid);
+                await Db.insert('users', {'id':nid, 'username':un, 'display_name':dn, 'password':BCrypt.hashpw(pw, BCrypt.gensalt()), 'role':role, 'permissions':perm, 'created_at':ts(DateTime.now()), 'status':'active'});
                 if (ctx.mounted) toast(ctx, 'تم إنشاء المستخدم $dn');
               }),
           body: ListView(children: [
@@ -1041,15 +1651,13 @@ class UsersPage extends StatelessWidget {
                       onPressed: () async {
                         final pw = await askText(ctx, 'باسورد جديد لـ ${u['username']}');
                         if (pw == null || pw.length < 4) return;
-                        await Db.exec('UPDATE users SET password=? WHERE id=?', [BCrypt.hashpw(pw, BCrypt.gensalt()), u['id']]);
-                        await Db.queueRow('users', u['id']);
+                        await Db.update('users', {'password': BCrypt.hashpw(pw, BCrypt.gensalt())}, 'id=?', [u['id']]);
                         if (ctx.mounted) toast(ctx, 'تم تغيير الباسورد');
                       }),
                   IconButton(
                       icon: Icon(u['status'] == 'active' ? Icons.block : Icons.check_circle),
                       onPressed: () async {
-                        await Db.exec('UPDATE users SET status=? WHERE id=?', [u['status'] == 'active' ? 'inactive' : 'active', u['id']]);
-                        await Db.queueRow('users', u['id']);
+                        await Db.update('users', {'status': u['status'] == 'active' ? 'inactive' : 'active'}, 'id=?', [u['id']]);
                       }),
                 ]),
               ),

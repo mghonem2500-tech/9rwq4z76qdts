@@ -34,7 +34,19 @@ class Db {
   static final changes = ValueNotifier<int>(0);
 
   /// Bump when a migration is added. 0/1 = builds up to v20 (user_version was never set).
-  static const schemaVersion = 3;
+  static const schemaVersion = 5;
+
+  /// Tables that sync to the server. Each one carries an updated_at stamp (set on every local write)
+  /// so a pull can ask only for rows newer than the last cursor.
+  static const syncedTables = [
+    'items', 'inventory', 'salary_employees', 'sales', 'expenses', 'rental_tables', 'employee_consumption', 'raw_material_transactions',
+    'customers', 'categories', 'tables_config', 'suppliers', 'supplier_invoices', 'supplier_payments', 'shifts', 'salaries',
+    'daily_consumption', 'orders', 'sales_returns', 'units', 'admin_expenses', 'inventory_logs', 'admin_received_days', 'purchase_returns', 'purchase_orders',
+    'users', 'settings'
+  ];
+
+  /// UTC ISO-8601 stamp with microseconds: the sync cursor unit.
+  static String stamp() => DateTime.now().toUtc().toIso8601String();
 
   static Future<void> open() async {
     final dir = await getDatabasesPath();
@@ -125,7 +137,22 @@ class Db {
     await d.execute('DELETE FROM sync_queue WHERE done=0 AND id NOT IN (SELECT MAX(id) FROM sync_queue WHERE done=0 GROUP BY tbl, row_id)');
     await d.execute('CREATE INDEX IF NOT EXISTS sync_queue_ix ON sync_queue (tbl, row_id, done)');
     await d.execute('CREATE TRIGGER IF NOT EXISTS sync_queue_dedupe BEFORE INSERT ON sync_queue BEGIN DELETE FROM sync_queue WHERE done=0 AND tbl=NEW.tbl AND row_id IS NEW.row_id; END');
+    // v4: incremental sync. Every synced row gets a modified stamp; deletes leave a tombstone so they can travel.
+    await d.execute('CREATE TABLE IF NOT EXISTS tombstones (tbl TEXT NOT NULL, row_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tbl, row_id))');
+    await d.execute('CREATE TABLE IF NOT EXISTS sync_state (k TEXT PRIMARY KEY, v TEXT)');
+    await d.execute('CREATE TABLE IF NOT EXISTS daily_sync_baseline (id INTEGER PRIMARY KEY, server_stamp TEXT)');
+    for (final t in syncedTables) {
+      try {
+        await d.execute('ALTER TABLE "$t" ADD COLUMN updated_at TEXT');
+      } catch (_) {}
+    }
     final uv = (await d.rawQuery('PRAGMA user_version')).first.values.first as int;
+    // Preserve existing values on v4 phones; this backfill only belongs to the original migration.
+    if (uv < 4) for (final t in syncedTables) {
+      try {
+        await d.execute("UPDATE \"$t\" SET updated_at='2026-01-01T00:00:00.000000Z' WHERE updated_at IS NULL OR updated_at=''");
+      } catch (_) {}
+    }
     if (uv < schemaVersion) await d.execute('PRAGMA user_version = $schemaVersion');
   }
 
@@ -141,12 +168,72 @@ class Db {
   }
 
   /// Insert + record in sync queue.
-  static Future<void> insert(String table, Map<String, Object?> row, {String idCol = 'id'}) async {
-    await d.insert(table, row);
-    await d.insert('sync_queue', {'tbl': table, 'row_id': '${row[idCol]}', 'op': 'upsert', 'created_at': ts(DateTime.now())});
-    await _act(table, 'insert', '${row[idCol]}');
+  static Future<void> insert(String table, Map<String, Object?> row, {String idCol = 'id', ConflictAlgorithm? conflictAlgorithm}) async {
+    final id = await d.transaction((tx) => insertIn(tx, table, row, idCol: idCol, conflictAlgorithm: conflictAlgorithm));
+    await _act(table, 'insert', id);
     changes.value++;
   }
+
+  static Future<String> insertIn(DatabaseExecutor tx, String table, Map<String, Object?> row, {String idCol = 'id', ConflictAlgorithm? conflictAlgorithm}) async {
+    final data = Map<String, Object?>.from(row);
+    if (syncedTables.contains(table)) data['updated_at'] = stamp();
+    final inserted = await tx.insert(table, data, conflictAlgorithm: conflictAlgorithm);
+    final key = '${data[idCol] ?? inserted}';
+    await _queue(tx, table, key, 'upsert');
+    return key;
+  }
+
+  // A deterministic negative 52-bit key for a new day/material aggregate.
+  // Existing server rows keep their legacy IDs. The caller checks for a local
+  // collision, and the server write independently checks the logical key.
+  static int dailyId(String date, String material) {
+    var hash = BigInt.parse('14695981039346656037');
+    final mask = (BigInt.one << 52) - BigInt.one;
+    final prime = BigInt.parse('1099511628211');
+    for (final byte in utf8.encode(jsonEncode([date, material]))) {
+      hash = ((hash ^ BigInt.from(byte)) * prime) & mask;
+    }
+    return -1 - hash.toInt();
+  }
+
+  static Future<void> rememberDailyBaseline(DatabaseExecutor tx, int id, Object? timestamp) async {
+    await tx.insert('daily_sync_baseline', {'id':id, 'server_stamp':timestamp}, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  /// A checkout uses the same row+queue transaction as the normal insert path.
+  static Future<void> recordDailyIn(DatabaseExecutor tx, String date, String material, num quantity) async {
+    final rows = await tx.rawQuery('SELECT rowid, id, updated_at FROM daily_consumption WHERE date=? AND material=? LIMIT 2', [date, material]);
+    if (rows.length > 1) throw StateError('Ambiguous daily consumption');
+    if (rows.isEmpty) {
+      final id = dailyId(date, material);
+      if ((await tx.rawQuery('SELECT 1 FROM daily_consumption WHERE id=? LIMIT 1', [id])).isNotEmpty) throw StateError('Daily consumption key collision');
+      final day = DateTime.parse(date);
+      await rememberDailyBaseline(tx, id, null);
+      await insertIn(tx, 'daily_consumption', {'id':id, 'date':date, 'material':material, 'total':quantity, 'month':day.month, 'year':day.year});
+      return;
+    }
+    final row = rows.single;
+    final oldId = row['id'];
+    final id = oldId is int ? oldId : dailyId(date, material);
+    if (oldId == null && (await tx.rawQuery('SELECT 1 FROM daily_consumption WHERE id=? LIMIT 1', [id])).isNotEmpty) {
+      throw StateError('Daily consumption key collision');
+    }
+    await rememberDailyBaseline(tx, id, oldId is int ? row['updated_at'] : null);
+    await tx.rawUpdate('UPDATE daily_consumption SET id=?, total=COALESCE(total,0)+?, updated_at=? WHERE rowid=?', [id, quantity, stamp(), row['rowid']]);
+    await _queue(tx, 'daily_consumption', '$id', 'upsert');
+  }
+
+  static Future<bool> repairDailyRow(int rowid, String date, String material) => d.transaction((tx) async {
+    final rows = await tx.rawQuery('SELECT rowid,id FROM daily_consumption WHERE date=? AND material=? LIMIT 2', [date, material]);
+    if (rows.length != 1 || rows.single['rowid'] != rowid || rows.single['id'] != null) return false;
+    final id = dailyId(date, material);
+    if ((await tx.rawQuery('SELECT 1 FROM daily_consumption WHERE id=? LIMIT 1', [id])).isNotEmpty) return false;
+    final n = await tx.rawUpdate('UPDATE daily_consumption SET id=? WHERE rowid=? AND id IS NULL', [id, rowid]);
+    if (n != 1) return false;
+    await rememberDailyBaseline(tx, id, null);
+    await _queue(tx, 'daily_consumption', '$id', 'upsert');
+    return true;
+  });
 
   static const _logMap = {
     'sales': ('المبيعات', 'sales'), 'expenses': ('المصروفات', 'expenses'), 'salaries': ('الرواتب', 'salaries'), 'shifts': ('الورديات', 'shifts'),
@@ -169,35 +256,58 @@ class Db {
 
   static String pkCol(String t) => t == 'shifts' ? 'shift_id' : (t == 'admin_received_days' ? 'business_date' : 'id');
 
-  /// Primary keys of the rows a WHERE clause touches (so the sync queue always holds real row ids).
-  static Future<List<String>> _ids(String table, String where, List<Object?> args, String? rowId) async {
+  static Future<void> _queue(DatabaseExecutor tx, String table, String id, String op) async {
+    if (!syncedTables.contains(table)) return;
+    await tx.insert('sync_queue', {'tbl': table, 'row_id': id, 'op': op, 'created_at': ts(DateTime.now())});
+  }
+
+  static Future<List<String>> _ids(DatabaseExecutor tx, String table, String where, List<Object?> args, String? rowId) async {
+    if (!syncedTables.contains(table)) return [];
     if (rowId != null) return [rowId];
-    try {
-      final r = await d.rawQuery('SELECT "${pkCol(table)}" k FROM "$table" WHERE $where', args);
-      return [for (final x in r) '${x['k']}'];
-    } catch (_) {
-      return [args.join(',')];
-    }
+    final r = await tx.rawQuery('SELECT "${pkCol(table)}" k FROM "$table" WHERE $where', args);
+    return [for (final x in r) '${x['k']}'];
   }
 
   static Future<void> update(String table, Map<String, Object?> vals, String where, List<Object?> args, {String? rowId}) async {
-    final ids = await _ids(table, where, args, rowId);
-    await d.update(table, vals, where: where, whereArgs: args);
-    final now = ts(DateTime.now());
-    for (final id in ids) {
-      await d.insert('sync_queue', {'tbl': table, 'row_id': id, 'op': 'upsert', 'created_at': now});
-    }
+    await d.transaction((tx) => updateIn(tx, table, vals, where, args, rowId: rowId));
     changes.value++;
   }
 
-  static Future<void> delete(String table, String where, List<Object?> args, {String? rowId}) async {
-    final ids = await _ids(table, where, args, rowId);
-    await d.delete(table, where: where, whereArgs: args);
-    final now = ts(DateTime.now());
-    for (final id in ids) {
-      await d.insert('sync_queue', {'tbl': table, 'row_id': id, 'op': 'delete', 'created_at': now});
-      await _act(table, 'delete', id);
+  static Future<void> updateIn(DatabaseExecutor tx, String table, Map<String, Object?> vals, String where, List<Object?> args, {String? rowId}) async {
+    final data = Map<String, Object?>.from(vals);
+    if (syncedTables.contains(table)) data['updated_at'] = stamp();
+    final ids = await _ids(tx, table, where, args, rowId);
+    final changed = await tx.update(table, data, where: where, whereArgs: args);
+    if (changed != 0) {
+      for (final id in ids) { await _queue(tx, table, id, 'upsert'); }
     }
+  }
+
+  static Future<void> updateStock(String id, num quantity) async {
+    await d.transaction((tx) => changeStockIn(tx, id, quantity));
+    changes.value++;
+  }
+
+  static Future<void> changeStockIn(DatabaseExecutor tx, String id, num quantity) async {
+    final n = await tx.rawUpdate('UPDATE inventory SET stock=COALESCE(stock,0)+?, updated_at=? WHERE id=?', [quantity, stamp(), id]);
+    if (n != 0) await _queue(tx, 'inventory', id, 'upsert');
+  }
+
+  static Future<void> deleteIn(DatabaseExecutor tx, String table, String where, List<Object?> args) async {
+    final keys = await _ids(tx, table, where, args, null);
+    if (await tx.delete(table, where: where, whereArgs: args) == 0) return;
+    for (final id in keys) { await _queue(tx, table, id, 'delete'); }
+  }
+
+  static Future<void> delete(String table, String where, List<Object?> args, {String? rowId}) async {
+    final ids = await d.transaction((tx) async {
+      final keys = await _ids(tx, table, where, args, rowId);
+      final n = await tx.delete(table, where: where, whereArgs: args);
+      if (n == 0) return <String>[];
+      for (final id in keys) { await _queue(tx, table, id, 'delete'); }
+      return keys;
+    });
+    for (final id in ids) { await _act(table, 'delete', id); }
     changes.value++;
   }
 
@@ -218,6 +328,35 @@ class Session {
   }
 
   static String get shiftId => '${shift?['shift_id'] ?? ''}';
+}
+
+/// Runs [fn] behind a small modal spinner so a short wait never looks like a frozen screen.
+Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async {
+  final nav = Navigator.of(c, rootNavigator: true);
+  var open = true;
+  showDialog<void>(
+    context: c,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        content: Row(children: [
+          const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 14),
+          Expanded(child: Text(msg)),
+        ]),
+      ),
+    ),
+  ).then((_) => open = false);
+  try {
+    return await fn();
+  } finally {
+    if (open) {
+      try {
+        nav.pop();
+      } catch (_) {}
+    }
+  }
 }
 
 Future<String?> askText(BuildContext c, String title, {String hint = '', bool num = false, String init = ''}) {

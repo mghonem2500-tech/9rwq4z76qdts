@@ -85,9 +85,7 @@ class _TreasuryPageState extends State<TreasuryPage> {
 
   Future<void> toggle(String d, bool cur) async {
     final now = ts(DateTime.now());
-    await Db.d.insert('admin_received_days', {'business_date': d, 'received': cur ? 0 : 1, 'received_at': now, 'received_by': Session.name}, conflictAlgorithm: ConflictAlgorithm.replace);
-    await Db.d.insert('sync_queue', {'tbl': 'admin_received_days', 'row_id': d, 'op': 'upsert', 'created_at': now});
-    Db.changes.value++;
+    await Db.insert('admin_received_days', {'business_date': d, 'received': cur ? 0 : 1, 'received_at': now, 'received_by': Session.name}, idCol: 'business_date', conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   @override

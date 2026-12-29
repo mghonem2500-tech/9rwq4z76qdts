@@ -157,6 +157,37 @@ class ShiftCard extends StatefulWidget {
 }
 
 class _ShiftCardState extends State<ShiftCard> {
+  Future<List<Object?>>? _future;
+  Timer? _t;
+
+  Future<List<Object?>> _load() async {
+    final sh = await Session.loadShift();
+    if (sh == null) return <Object?>[null, 0.0, 0.0, 0.0, 0];
+    final st = await Biz.stats('${sh['business_date']}');
+    return <Object?>[sh, st['expected'], st['total_sales'], st['expenses']! + st['salaries']!, st['count']!.toInt()];
+  }
+
+  void _refresh() {
+    _t?.cancel();
+    _t = Timer(const Duration(milliseconds: 600), () {
+      if (mounted) setState(() => _future = _load());
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+    Db.changes.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    Db.changes.removeListener(_refresh);
+    _t?.cancel();
+    super.dispose();
+  }
+
   Widget _kv(String k, String v, {bool big = false}) => Expanded(
         child: Column(children: [
           Text(k, style: const TextStyle(color: Colors.white70, fontSize: 11)),
@@ -167,12 +198,7 @@ class _ShiftCardState extends State<ShiftCard> {
 
   @override
   Widget build(BuildContext ctx) => DbBuilder((c) => FutureBuilder<List<Object?>>(
-        future: () async {
-          final sh = await Session.loadShift();
-          if (sh == null) return <Object?>[null, 0.0, 0.0, 0.0, 0];
-          final st = await Biz.stats('${sh['business_date']}');
-          return <Object?>[sh, st['expected'], st['total_sales'], st['expenses']! + st['salaries']!, st['count']!.toInt()];
-        }(),
+        future: _future ??= _load(),
         builder: (ctx, snap) {
           final d = snap.data;
           final sh = d?[0] as Map<String, Object?>?;
@@ -229,6 +255,30 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  Future<Map<String, Object?>>? _future;
+  Timer? _t;
+
+  void _refresh() {
+    _t?.cancel();
+    _t = Timer(const Duration(milliseconds: 600), () {
+      if (mounted) setState(() => _future = load());
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _future = load();
+    Db.changes.addListener(_refresh);
+  }
+
+  @override
+  void dispose() {
+    Db.changes.removeListener(_refresh);
+    _t?.cancel();
+    super.dispose();
+  }
+
   Future<Map<String, Object?>> load() async {
     final bd = bizDate();
     final st = await Biz.stats(bd);
@@ -412,7 +462,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<Map<String, Object?>>(
-        future: load(),
+        future: _future ??= load(),
         builder: (ctx, snap) {
           final d = snap.data;
           final st = d?['st'] as Map<String, double>?;
@@ -422,6 +472,21 @@ class _HomePageState extends State<HomePage> {
           return ListView(padding: const EdgeInsets.only(bottom: 90), children: [
             header('${d?['cafe'] ?? 'نظام الكافيه'}'),
             const ShiftCard(),
+            ValueListenableBuilder<String>(
+              valueListenable: Sync.conflict,
+              builder: (c, msg, _) => msg.isEmpty
+                  ? const SizedBox.shrink()
+                  : Container(
+                      margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(color: Colors.red.withValues(alpha: .15), borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.redAccent)),
+                      child: Row(children: [
+                        const Icon(Icons.error_outline, color: Colors.redAccent),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text(msg, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                      ]),
+                    ),
+            ),
             if (low.isNotEmpty)
               FadeSlide(
                 child: InkWell(

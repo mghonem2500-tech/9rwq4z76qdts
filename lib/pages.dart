@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'core.dart';
+import 'main.dart';
 import 'pages2.dart';
 import 'pages2.dart' show sumCard;
 import 'extras.dart' show gold;
@@ -9,7 +10,23 @@ import 'purchases_extra.dart';
 class ShiftsPage extends StatelessWidget {
   const ShiftsPage({super.key});
 
-  static Future<double> expectedCash(String shiftId, String bd) async => (await Biz.stats(bd))['expected']!;
+  /// The expected drawer cash in ONE query instead of the eight Biz.stats runs.
+  static Future<double> expectedCash(String shiftId, String bd) async {
+    const nc = "(is_carried_forward=0 OR is_carried_forward IS NULL)";
+    final r = await Db.one('''
+      SELECT
+        (SELECT start_cash FROM shifts WHERE business_date=? AND start_cash>0 ORDER BY start_time ASC LIMIT 1) sc,
+        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND $nc) tot,
+        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND LOWER(TRIM(payment_method))='card' AND $nc) card,
+        (SELECT COALESCE(SUM(price*quantity),0) FROM sales WHERE business_date=? AND LOWER(TRIM(payment_method))='transfer' AND $nc) tr,
+        (SELECT COALESCE(SUM(amount),0) FROM expenses WHERE business_date=?) exp,
+        (SELECT COALESCE(SUM(paid_amount),0) FROM salaries WHERE business_date=?) sal
+    ''', [bd, bd, bd, bd, bd, bd]);
+    final start = r?['sc'] == null ? await Biz.openingCash(bd) : num0(r?['sc']);
+    final total = num0(r?['tot']);
+    final cash = total - num0(r?['card']) - num0(r?['tr']);
+    return start + cash - num0(r?['exp']) - num0(r?['sal']);
+  }
 
   static Future<void> open(BuildContext c) async {
     final v = await askText(c, 'فتح وردية: رصيد بداية الدرج', num: true, hint: 'مبلغ الكاش');
@@ -19,22 +36,19 @@ class ShiftsPage extends StatelessWidget {
       if (c.mounted) toast(c, 'توجد وردية مفتوحة بالفعل باسم ${Session.shift!['cashier_name']}');
       return;
     }
+    if (!c.mounted) return;
     final now = DateTime.now();
-    await Db.insert(
-        'shifts',
-        {
-          'shift_id': 'SH_${newId()}',
-          'cashier_name': Session.name,
-          'start_time': ts(now),
-          'status': 'open',
-          'start_cash': amt,
-          'shift_type': 'cashier',
-          'business_date': bizDate(now),
-          'cashier_id': Session.user['id'],
-        },
-        idCol: 'shift_id');
-    await Session.loadShift();
-    Db.changes.value++;
+    final result = await withBusy(c, 'بنسجل فتح الوردية على السيرفر...', () => Sync.changeShift({
+      'shift_id': 'SH_${newId()}',
+      'cashier_name': Session.name,
+      'start_time': ts(now),
+      'status': 'open',
+      'start_cash': amt,
+      'shift_type': 'cashier',
+      'business_date': bizDate(now),
+      'cashier_id': Session.user['id'],
+    }, opening: true));
+    if (result != null && c.mounted) toast(c, result);
   }
 
   static Future<void> close(BuildContext c) async {
@@ -46,13 +60,17 @@ class ShiftsPage extends StatelessWidget {
       if (c.mounted) toast(c, 'فيه طاولات مفتوحة. اقفلها الأول.');
       return;
     }
-    final exp = await expectedCash('${s['shift_id']}', '${s['business_date']}');
+    // The dialog opens immediately; the expected cash is computed behind it, with a spinner, never in front of it.
+    final exp = await showDialog<double>(context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
+    if (exp == null) return;
     if (!c.mounted) return;
-    final ok = await confirmDlg(c, 'قفل الوردية؟ الكاش المتوقع في الدرج: ${money(exp)}');
-    if (!ok) return;
-    await Db.update('shifts', {'status': 'closed', 'end_time': ts(DateTime.now()), 'end_cash_expected': exp}, 'shift_id=?', [s['shift_id']]);
-    await Session.loadShift();
-    Db.changes.value++;
+    final result = await withBusy(c, 'بنسجل قفل الوردية على السيرفر...', () => Sync.changeShift({
+      'shift_id': s['shift_id'],
+      'status': 'closed',
+      'end_time': ts(DateTime.now()),
+      'end_cash_expected': exp,
+    }, opening: false));
+    if (result != null && c.mounted) toast(c, result);
   }
 
   @override
@@ -233,4 +251,49 @@ Future<void> adminExpenseForPayment(String supplier, double amount, String invoi
     'date': ts(now), 'shift_id': Session.shiftId, 'month': two(now.month), 'year': '${now.year}', 'business_date': bizDate(now),
     'source_type': 'supplier_payment', 'source_ref_id': ref,
   });
+}
+
+
+/// Close-shift confirmation. Appears at once and fills the expected cash in when the one query returns.
+class CloseShiftDialog extends StatefulWidget {
+  final String shiftId;
+  final String bd;
+  const CloseShiftDialog({super.key, required this.shiftId, required this.bd});
+  @override
+  State<CloseShiftDialog> createState() => _CloseShiftDialogState();
+}
+
+class _CloseShiftDialogState extends State<CloseShiftDialog> {
+  double? _exp;
+  String? _err;
+  @override
+  void initState() {
+    super.initState();
+    ShiftsPage.expectedCash(widget.shiftId, widget.bd).then((v) {
+      if (mounted) setState(() => _exp = v);
+    }).catchError((Object e) {
+      if (mounted) setState(() => _err = 'مقدرتش أحسب الكاش: $e');
+    });
+  }
+
+  @override
+  Widget build(BuildContext c) => AlertDialog(
+        title: const Text('قفل الوردية؟'),
+        content: _err != null
+            ? Text(_err!)
+            : _exp == null
+                ? const Row(children: [
+                    SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
+                    SizedBox(width: 14),
+                    Expanded(child: Text('بنحسب الكاش المتوقع في الدرج...')),
+                  ])
+                : Text('الكاش المتوقع في الدرج: ${money(_exp!)}'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('إلغاء')),
+          FilledButton(
+            onPressed: _exp == null ? null : () => Navigator.pop(c, _exp),
+            child: const Text('تأكيد القفل'),
+          ),
+        ],
+      );
 }

@@ -438,11 +438,9 @@ Future<void> putSetting(String k, String v) async {
   final ex = await Db.one('SELECT id FROM settings WHERE `key`=?', [k]);
   final now = ts(DateTime.now());
   if (ex == null) {
-    final nid = await Db.d.insert('settings', {'key': k, 'value': v, 'created_at': now, 'updated_at': now});
-    await Db.queueRow('settings', nid);
+    await Db.insert('settings', {'key': k, 'value': v, 'created_at': now, 'updated_at': now});
   } else {
-    await Db.d.update('settings', {'value': v, 'updated_at': now}, where: '`key`=?', whereArgs: [k]);
-    await Db.queueRow('settings', ex['id']);
+    await Db.update('settings', {'value': v, 'updated_at': now}, '`key`=?', [k]);
   }
   Db.changes.value++;
 }
