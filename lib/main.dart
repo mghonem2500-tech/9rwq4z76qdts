@@ -203,9 +203,14 @@ class Sync {
     if (_started) return;
     _started = true;
     WidgetsBinding.instance.addObserver(_Life());
-    // Every write (Db.changes) schedules a push. Changes made by the sync's own pull are ignored.
+    // Only a write that queued a row schedules a push. Plenty of writes (session keys,
+    // activity log, the assistant's stats) queue nothing, and pushing for those was a
+    // full sync cycle for no reason.
+    var lastQueued = Db.queuedV;
     Db.changes.addListener(() {
       if (_pulling) return;
+      if (Db.queuedV == lastQueued) return;
+      lastQueued = Db.queuedV;
       kick();
     });
     // Safety net / reconnect: every 10 s. Pending work and not stuck -> push (this is what resumes after the internet returns,
@@ -352,6 +357,12 @@ class Sync {
       }
       if (!await hasNet()) {
         status.value = 'offline';
+        return;
+      }
+      // Nothing queued, nothing pending, already online: this tick is only the idle
+      // reconnect check. Skip the upload/pull/repair cycle and its queries.
+      if (!force && pending.value == 0 && status.value == 'online' && !_again) {
+        lastSync = DateTime.now();
         return;
       }
       // Check the server is really reachable and the tables exist (never show "online" blindly).
@@ -779,6 +790,7 @@ class Sync {
       await _checkOpenShifts();
       _bump = DateTime.now();
       Db.changes.value++;
+    DbChanges.bumpAll();
       return first ? await _localSyncCount() : loaded;
     } finally {
       pullProgress.value = null;
@@ -1032,6 +1044,7 @@ class Sync {
     });
     await Session.loadShift();
     Db.changes.value++;
+    DbChanges.bumpAll();
   }
 
   /// Queue every row of every sync table (first full upload of old data).

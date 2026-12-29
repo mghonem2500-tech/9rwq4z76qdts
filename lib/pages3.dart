@@ -443,6 +443,7 @@ Future<void> putSetting(String k, String v) async {
     await Db.update('settings', {'value': v, 'updated_at': now}, '`key`=?', [k]);
   }
   Db.changes.value++;
+    DbChanges.bumpAll();
 }
 
 class SettingsHub extends StatelessWidget {

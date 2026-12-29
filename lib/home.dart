@@ -597,7 +597,7 @@ class _PosPageState extends State<PosPage> {
   }
 
   @override
-  Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<List<Object>>(
+  Widget build(BuildContext c) => DbGroupsBuilder(const ['orders'], (ctx) => FutureBuilder<List<Object>>(
         future: load(),
         builder: (ctx, snap) {
           if (!snap.hasData) return const Center(child: CircularProgressIndicator());

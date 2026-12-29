@@ -50,7 +50,7 @@ class _TablesPageState extends State<TablesPage> {
   void initState() {
     super.initState();
     load();
-    Db.changes.addListener(load);
+    DbChanges.of('orders').addListener(load);
     t = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
@@ -58,7 +58,7 @@ class _TablesPageState extends State<TablesPage> {
 
   @override
   void dispose() {
-    Db.changes.removeListener(load);
+    DbChanges.of('orders').removeListener(load);
     t?.cancel();
     super.dispose();
   }
@@ -420,6 +420,7 @@ class _TableDetailState extends State<TableDetail> {
       }
     }
     Db.changes.value++;
+    DbChanges.bumpAll();
     await load();
     if (mounted) toast(context, 'تم إرسال ${list.length} صنف للبوفيه');
   }
@@ -1043,5 +1044,6 @@ Future<String?> closeTable(String tableId, String tableName, String method, List
   });
   } catch (_) { return 'متمش قفل الطاولة. راجع المخزون وحاول تاني.'; }
   Db.changes.value++;
+    DbChanges.bumpAll();
   return null;
 }

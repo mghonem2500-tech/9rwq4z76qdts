@@ -45,6 +45,21 @@ class Db {
     'users', 'settings'
   ];
 
+  /// Bumped whenever a table the assistant parses changes (items, tables, learned
+  /// aliases), so its in-memory cache knows to reload instead of scanning per sentence.
+  static int catalogV = 0;
+
+  /// Bumped whenever a row is actually queued for upload, so the sync tick can tell
+  /// "a write happened" from "there is nothing to push".
+  static int queuedV = 0;
+
+  static bool _isCatalog(String t) => t == 'items' || t == 'tables_config' || t == 'assistant_aliases';
+
+  /// Bumped when stock or sales move, so the assistant's opening warning does not re-run
+  /// its queries every time the sheet opens.
+  static int stockV = 0;
+  static bool _isStock(String t) => t == 'sales' || t == 'inventory' || t == 'daily_consumption' || t == 'items';
+
   /// UTC ISO-8601 stamp with microseconds: the sync cursor unit.
   static String stamp() => DateTime.now().toUtc().toIso8601String();
 
@@ -174,8 +189,11 @@ class Db {
 
   /// Insert + record in sync queue.
   static Future<void> insert(String table, Map<String, Object?> row, {String idCol = 'id', ConflictAlgorithm? conflictAlgorithm}) async {
+    if (_isCatalog(table)) catalogV++;
+    if (_isStock(table)) stockV++;
     final id = await d.transaction((tx) => insertIn(tx, table, row, idCol: idCol, conflictAlgorithm: conflictAlgorithm));
     await _act(table, 'insert', id);
+    DbChanges.bump(table);
     changes.value++;
   }
 
@@ -264,6 +282,7 @@ class Db {
   static Future<void> _queue(DatabaseExecutor tx, String table, String id, String op) async {
     if (!syncedTables.contains(table)) return;
     await tx.insert('sync_queue', {'tbl': table, 'row_id': id, 'op': op, 'created_at': ts(DateTime.now())});
+    queuedV++;
   }
 
   static Future<List<String>> _ids(DatabaseExecutor tx, String table, String where, List<Object?> args, String? rowId) async {
@@ -274,7 +293,10 @@ class Db {
   }
 
   static Future<void> update(String table, Map<String, Object?> vals, String where, List<Object?> args, {String? rowId}) async {
+    if (_isCatalog(table)) catalogV++;
+    if (_isStock(table)) stockV++;
     await d.transaction((tx) => updateIn(tx, table, vals, where, args, rowId: rowId));
+    DbChanges.bump(table);
     changes.value++;
   }
 
@@ -305,6 +327,7 @@ class Db {
   }
 
   static Future<void> delete(String table, String where, List<Object?> args, {String? rowId}) async {
+    if (_isCatalog(table)) catalogV++;
     final ids = await d.transaction((tx) async {
       final keys = await _ids(tx, table, where, args, rowId);
       final n = await tx.delete(table, where: where, whereArgs: args);
@@ -313,6 +336,7 @@ class Db {
       return keys;
     });
     for (final id in ids) { await _act(table, 'delete', id); }
+    DbChanges.bump(table);
     changes.value++;
   }
 
@@ -485,12 +509,59 @@ Future<String?> pickOne(BuildContext c, String title, List<String> opts) => show
         ]));
 
 /// Rebuilds when the database changes.
+/// Table-scoped change signals. One write used to bump a single global notifier, so
+/// every mounted screen rebuilt and re-ran its queries - including screens showing
+/// nothing that changed. Screens that read a narrow set of tables listen to a group.
+class DbChanges {
+  static const groups = <String, Set<String>>{
+    // anything that changes what a table looks like (order lines, rentals, closes)
+    'orders': {'orders', 'tables_config', 'rental_tables', 'kitchen_order_states', 'sales', 'sales_returns'},
+    // money screens: expenses, salaries, treasury, shifts
+    'money': {'expenses', 'salaries', 'salary_employees', 'admin_expenses', 'admin_received_days', 'employee_consumption', 'shifts'},
+    // stock, recipes and purchases
+    'stock': {'inventory', 'items', 'inventory_logs', 'daily_consumption', 'raw_material_transactions', 'purchase_orders', 'purchase_returns', 'suppliers', 'supplier_invoices', 'supplier_payments'},
+    // names and settings
+    'catalog': {'items', 'tables_config', 'customers', 'categories', 'units', 'users', 'settings'},
+  };
+
+  static final _notifiers = <String, ValueNotifier<int>>{};
+
+  static ValueNotifier<int> of(String group) =>
+      _notifiers.putIfAbsent(group, () => ValueNotifier<int>(0));
+
+  static void bump(String table) {
+    for (final e in groups.entries) {
+      if (e.value.contains(table)) of(e.key).value++;
+    }
+  }
+
+  /// For the few paths that change rows inside a transaction and only signal once it
+  /// commits, where the table is not one the caller passes down: tell every group.
+  static void bumpAll() {
+    for (final n in _notifiers.values) {
+      n.value++;
+    }
+  }
+}
+
 class DbBuilder extends StatelessWidget {
   final Widget Function(BuildContext) builder;
   const DbBuilder(this.builder, {super.key});
   @override
   Widget build(BuildContext context) =>
       ValueListenableBuilder<int>(valueListenable: Db.changes, builder: (c, _, __) => builder(c));
+}
+
+/// Rebuilds only when a table in [groups] changes.
+class DbGroupsBuilder extends StatelessWidget {
+  final List<String> groups;
+  final Widget Function(BuildContext) builder;
+  const DbGroupsBuilder(this.groups, this.builder, {super.key});
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([for (final g in groups) DbChanges.of(g)]),
+        builder: (c, _) => builder(c),
+      );
 }
 
 Widget statCard(String t, String v, {Color? color}) => Expanded(

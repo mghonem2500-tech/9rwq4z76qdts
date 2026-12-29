@@ -96,6 +96,8 @@ class Voice {
         await _tts.setLanguage('ar-EG');
         await _tts.setSpeechRate(0.5);
         await _tts.setPitch(1.0);
+        // Wait for the phone voice to finish instead of guessing a delay afterwards.
+        await _tts.awaitSpeakCompletion(true);
         ttsReady = true;
       }
       await _tts.speak(t);
@@ -127,9 +129,9 @@ class Voice {
       return false;
     }
     if (tail.isNotEmpty) {
+      // speak() now resolves when the phone voice is actually done, so the next clip
+      // starts right away instead of after a guessed pause
       await _tts_(tail);
-      // wait roughly for the phone voice before the closing clip
-      await Future.delayed(Duration(milliseconds: 400 + tail.length * 70));
     }
     for (final k in after) {
       try {
@@ -150,6 +152,7 @@ Future<void> ensureAliasTable() => Db.d.execute('CREATE TABLE IF NOT EXISTS assi
 Future<void> learnAlias(String alias, String kind, String target) async {
   await ensureAliasTable();
   await Db.d.rawInsert('INSERT INTO assistant_aliases (alias, kind, target, created_at) VALUES (?,?,?,?) ON CONFLICT(alias) DO UPDATE SET target=excluded.target, kind=excluded.kind, uses=uses+1', [alias, kind, target, ts(DateTime.now())]);
+  Db.catalogV++; // the parser's alias cache must reload
 }
 
 Future<List<Map<String, Object?>>> loadAliases() async {
@@ -784,6 +787,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
               icon: const Icon(Icons.delete_outline),
               onPressed: () async {
                 await Db.d.delete('assistant_aliases', where: 'id=?', whereArgs: [a['id']]);
+                Db.catalogV++;
                 refresh();
               }),
         ),

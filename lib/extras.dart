@@ -175,6 +175,7 @@ class _KitchenPageState extends State<KitchenPage> {
       await Db.d.update('kitchen_order_states', {'prepared': v ? 1 : 0, 'pending': v ? 0 : 1, 'prepared_at': v ? now : null, 'updated_at': now}, where: 'order_id=?', whereArgs: [o['id']]);
     }
     Db.changes.value++;
+    DbChanges.bumpAll();
   }
 
   @override

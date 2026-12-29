@@ -169,8 +169,8 @@ String _fromRaw(String raw, String normName) {
 /// "new_table" only makes the app ask which table he means.
 Future<ParsedCommand?> commandFromPayload(Map<String, dynamic> res) async {
     final cmd = ParsedCommand();
-    final items = await Db.q('SELECT * FROM items');
-    final tables = await Db.q('SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1');
+    final items = await ParseCache.items();
+    final tables = await ParseCache.tables();
     final cust = '${res['customer'] ?? ''}'.trim();
     if (cust.isNotEmpty && cust != 'null') cmd.customer = cust;
     // a name he gives is the customer name on the table, never the name of a table
@@ -244,17 +244,49 @@ class ParsedCommand {
   bool removeMode = false; // "شيل الشاي"
 }
 
+/// The parser needs the item list, the table list and the learned aliases for every
+/// sentence. Those three are small and change rarely, so they are cached and reloaded
+/// only when a catalog write lands (Db.catalogV). Scanning them per sentence was the
+/// main reason the sheet felt slow.
+class ParseCache {
+  static int _v = -1;
+  static List<Map<String, Object?>>? _items, _tables, _aliases;
+
+  static void _check() {
+    if (_v == Db.catalogV) return;
+    _v = Db.catalogV;
+    _items = null;
+    _tables = null;
+    _aliases = null;
+  }
+
+  static Future<List<Map<String, Object?>>> items() async {
+    _check();
+    return _items ??= await Db.q('SELECT * FROM items');
+  }
+
+  static Future<List<Map<String, Object?>>> tables() async {
+    _check();
+    return _tables ??= await Db.q("SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1");
+  }
+
+  static Future<List<Map<String, Object?>>> aliases() async {
+    _check();
+    return _aliases ??= await loadAliases();
+  }
+}
+
 /// Local Arabic (Egyptian) command parser. No cloud AI: matches product and table names from the local DB.
 Future<ParsedCommand> parseCommand(String raw) async {
   var text = norm(raw);
-  for (final al in await loadAliases()) {
+  for (final al in await ParseCache.aliases()) {
     final k = '${al['alias']}';
     if (k.isEmpty) continue;
     text = (' $text ').replaceAll(' $k ', ' ${norm('${al['target']}')} ').trim();
   }
   final cmd = ParsedCommand();
-  final tables = await Db.q("SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1");
-  final items = await Db.q('SELECT * FROM items');
+  final tables = await ParseCache.tables();
+  final items = await ParseCache.items();
 
   final itemNorms = [for (final it in items) norm('${it['name']}')].where((e) => e.isNotEmpty).toList();
 
@@ -638,18 +670,33 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   /// On opening: items that are low/finished AND had movement today.
+  /// Computed once per business day per stock change: the sheet opens dozens of times a
+  /// shift and re-running these two queries each time was pure cost.
+  static String? _alertDay;
+  static int _alertV = -1;
+  static String? _alertText;
+  static bool _alertHot = false;
+
   Future<void> openingAlert() async {
     try {
       final bd = bizDate();
-      final low = await lowStock();
-      if (low.isEmpty) return;
-      final moved = await Db.q('SELECT DISTINCT item_name FROM sales WHERE business_date=?', [bd]);
-      final names = moved.map((e) => '${e['item_name']}').toSet();
-      final hot = low.where((l) => names.contains('${l['name']}')).toList();
-      final show = (hot.isEmpty ? low : hot).take(5).toList();
-      if (show.isEmpty) return;
-      final txt = show.map((e) => '${e['name']} (${num0(e['stock'])})').join('، ');
-      add(_Msg(hot.isEmpty ? 'عندك نواقص: $txt' : 'قبل ما نبدأ: $txt قربوا يخلصوا وكان فيهم حركة النهارده.', false, const []));
+      if (_alertDay != bd || _alertV != Db.stockV) {
+        _alertDay = bd;
+        _alertV = Db.stockV;
+        _alertText = null;
+        final low = await lowStock();
+        if (low.isEmpty) return;
+        final moved = await Db.q('SELECT DISTINCT item_name FROM sales WHERE business_date=?', [bd]);
+        final names = moved.map((e) => '${e['item_name']}').toSet();
+        final hot = low.where((l) => names.contains('${l['name']}')).toList();
+        final show = (hot.isEmpty ? low : hot).take(5).toList();
+        if (show.isEmpty) return;
+        final txt = show.map((e) => '${e['name']} (${num0(e['stock'])})').join('، ');
+        _alertHot = hot.isEmpty;
+        _alertText = _alertHot ? 'عندك نواقص: $txt' : 'قبل ما نبدأ: $txt قربوا يخلصوا وكان فيهم حركة النهارده.';
+      }
+      if (_alertText == null) return;
+      add(_Msg(_alertText!, false, const []));
     } catch (_) {}
   }
 
@@ -923,8 +970,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
         final cfg = await AiConfig.load();
         if (cfg.ready) {
           // 2) outside the app's business? refuse locally, never spend a token
-          final items = [for (final i in await Db.q('SELECT name FROM items')) '${i['name']}'];
-          final tables = [for (final x in await Db.q('SELECT name FROM tables_config WHERE COALESCE(is_active,1)=1')) '${x['name']}'];
+          final items = [for (final i in await ParseCache.items()) '${i['name']}'];
+          final tables = [for (final x in await ParseCache.tables()) '${x['name']}'];
           if (!inScope(t, items, tables)) {
             return say('ده خارج اختصاصي يا معلم. أنا مساعد الكاشير بس: الطاولات والطلبات والمنيو والمخزون والمبيعات.', keys: ['out_of_scope']);
           }
@@ -983,7 +1030,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   /// Not understood: ask which item he means, and remember the answer as an alias.
   Future<void> notUnderstood(String raw) async {
     final text = norm(raw);
-    final items = await Db.q('SELECT * FROM items');
+    final items = await ParseCache.items();
     final toks = text.split(' ').where((w) => w.length > 2 && numberOf(w) == null).toList();
     final scored = <(Map<String, Object?>, int)>[];
     for (final it in items) {
@@ -1023,8 +1070,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> teachAlias(String word, String target) async {
-    final items = await Db.q('SELECT * FROM items');
-    final tables = await Db.q('SELECT * FROM tables_config');
+    final items = await ParseCache.items();
+    final tables = await ParseCache.tables();
     final tn = norm(target);
     final it = items.where((i) => norm('${i['name']}') == tn || norm('${i['name']}').contains(tn)).toList();
     final tb = tables.where((i) => norm('${i['name']}') == tn || norm('${i['name']}').contains(tn)).toList();
@@ -1048,8 +1095,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Future<ParsedCommand?> aiCommand(String text) async {
     final cfg = await AiConfig.load();
     if (!cfg.ready) return null;
-    final items = await Db.q('SELECT name FROM items');
-    final tables = await Db.q('SELECT name FROM tables_config WHERE COALESCE(is_active,1)=1');
+    final items = [for (final i in await ParseCache.items()) '${i['name']}'];
+    final tables = [for (final t in await ParseCache.tables()) '${t['name']}'];
     final res = await aiInterpret(text, [for (final i in items) '${i['name']}'], [for (final t in tables) '${t['name']}']);
     if (res == null) return null;
     final cmd = await _fromPayload(res);
