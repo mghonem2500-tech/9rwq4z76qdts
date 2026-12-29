@@ -54,20 +54,64 @@ bool _close(String a, String b) {
   return _lev(a, b) <= 1;
 }
 
-/// Creates a new table (next free number unless a name is given) and returns it.
-Future<Map<String, Object?>> createTable({String name = ''}) async {
+/// Number inside a table name: "3", "ترابيزة ٣", "table 3" -> 3. 0 when it has none.
+int tableNo(String name) {
+  final m = RegExp(r'\d+').firstMatch(norm(name));
+  return m == null ? 0 : (int.tryParse(m.group(0)!) ?? 0);
+}
+
+/// The table he named: a full table name in the sentence, else "ترابيزة ٣" / "table 3".
+/// Matching on the number (not on the raw text) keeps "ترابيزة ٢" from hitting "ترابيزة ٢٠".
+Map<String, Object?>? matchTable(String text, List<Map<String, Object?>> tables) {
+  var best = 0;
+  Map<String, Object?>? found;
+  for (final tb in tables) {
+    final n = norm('${tb['name']}');
+    if (n.isEmpty || n.length <= best) continue;
+    final re = RegExp('(^| )${RegExp.escape(n)}( |\$)');
+    if (re.hasMatch(' $text ')) {
+      found = tb;
+      best = n.length;
+    }
+  }
+  if (found != null) return found;
+  final m = RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة|table)\s*(?:رقم\s*)?(\S+)').firstMatch(text);
+  if (m == null) return null;
+  final num_ = numberOf(m.group(1)!);
+  if (num_ == null) return null;
+  for (final tb in tables) {
+    final nm = norm('${tb['name']}');
+    if (tableNo(nm) == num_ && !nm.contains('بلاي') && !nm.contains('بلي')) return tb;
+  }
+  for (final tb in tables) {
+    if ('${tb['id']}' == 'table$num_') return tb;
+  }
+  return null;
+}
+
+/// Creates a table and returns it: the number he asked for when it is free, else the
+/// next free number. Never reuses a number and never falls back to "1".
+Future<Map<String, Object?>> createTable({String name = '', int number = 0}) async {
   final all = await Db.q('SELECT name FROM tables_config');
   var maxN = 0;
+  var prefix = '';
   for (final r in all) {
-    final n = int.tryParse('${r['name']}'.trim());
-    if (n != null && n > maxN) maxN = n;
+    final rawName = '${r['name']}'.trim();
+    final n = tableNo(rawName);
+    if (n > maxN) maxN = n;
+    if (prefix.isEmpty && n > 0) {
+      final m = RegExp(r'^(.*?)\s*\d+\s*$').firstMatch(norm(rawName));
+      if (m != null) prefix = m.group(1)!.trim();
+    }
   }
-  final used = {for (final r in all) '${r['name']}'.trim()};
-  var next = maxN + 1;
-  while (used.contains('$next')) {
+  final used = {for (final r in all) norm('${r['name']}')};
+  String label(int n) => prefix.isEmpty ? '$n' : '$prefix $n';
+  var next = number > 0 ? number : maxN + 1;
+  if (next < 1) next = 1;
+  while (used.contains(norm(label(next)))) {
     next++;
   }
-  final nm = name.trim().isEmpty ? '$next' : name.trim();
+  final nm = name.trim().isNotEmpty ? name.trim() : label(next);
   final id = newId('tbl_');
   await Db.insert('tables_config', {
     'id': id,
@@ -120,6 +164,65 @@ String _fromRaw(String raw, String normName) {
   return normName;
 }
 
+/// Builds a command from an AI answer (also used for learned sentences, without
+/// calling the AI). A table is never created from here: a model that says
+/// "new_table" only makes the app ask which table he means.
+Future<ParsedCommand?> commandFromPayload(Map<String, dynamic> res) async {
+    final cmd = ParsedCommand();
+    final items = await Db.q('SELECT * FROM items');
+    final tables = await Db.q('SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1');
+    final cust = '${res['customer'] ?? ''}'.trim();
+    if (cust.isNotEmpty && cust != 'null') cmd.customer = cust;
+    // a name he gives is the customer name on the table, never the name of a table
+    final tnmAi = '${res['table_name'] ?? ''}'.trim();
+    if (cmd.customer.isEmpty && tnmAi.isNotEmpty && tnmAi != 'null') cmd.customer = tnmAi;
+    // "new_table" from the model is not permission to create one: his tables are a fixed set
+    if (res['new_table'] == true) cmd.askWhich = true;
+    final tname = norm('${res['table'] ?? ''}');
+    if (tname.isNotEmpty && tname != 'null') {
+      final hit = tables.where((x) => norm('${x['name']}') == tname).toList();
+      if (hit.isNotEmpty) {
+        cmd.table = hit.first;
+        cmd.askWhich = false;
+      }
+    }
+    final intent = '${res['intent'] ?? ''}';
+    if (intent == 'order') {
+      for (final l in (res['lines'] as List? ?? [])) {
+        final nm = norm('${(l as Map)['item'] ?? ''}');
+        final hit = items.where((x) => norm('${x['name']}') == nm).toList();
+        if (hit.isEmpty) continue;
+        cmd.lines.add(OrderLine(hit.first, int.tryParse('${l['qty'] ?? 1}') ?? 1));
+      }
+      if (cmd.lines.isEmpty) return null;
+      cmd.kind = 'order';
+      return cmd;
+    }
+    if (intent == 'open_new') {
+      // "ترابيزة جديدة" means a table, not a new table: ask which one
+      cmd.kind = 'order';
+      cmd.askWhich = true;
+      return cmd;
+    }
+    if (intent == 'open' && cmd.table != null) {
+      cmd.kind = 'open';
+      return cmd;
+    }
+    if (intent == 'customer' && cmd.customer.isNotEmpty) {
+      cmd.kind = 'customer';
+      cmd.arg = cmd.customer;
+      if (cmd.table == null) cmd.askWhich = true;
+      return cmd;
+    }
+    final q = '${res['query'] ?? ''}';
+    if (intent == 'query' && q.isNotEmpty && q != 'null') {
+      cmd.kind = 'query';
+      cmd.query = q;
+      return cmd;
+    }
+    return null;
+  }
+
 class OrderLine {
   final Map<String, Object?> item;
   int qty;
@@ -134,10 +237,10 @@ class ParsedCommand {
   String arg = '';
   double amount = 0;
   String customer = ''; // customer name spoken in the same sentence
-  String tableName = ''; // name of a NEW table spoken in the same sentence: "ترابيزة جديدة باسم المعلم"
   bool addTable = false; // explicit request to CREATE one: "ضيف ترابيزة" / "ترابيزة زيادة"
   bool askWhich = false; // a table was mentioned but not resolved: ask, never invent
-  bool newTable = false; // "على ترابيزة جديدة"
+  bool newTable = false; // an explicit "add a table" with no table to put it on
+  int newNumber = 0; // the number he asked for when creating: "ضيف ترابيزة ٢١"
   bool removeMode = false; // "شيل الشاي"
 }
 
@@ -156,8 +259,9 @@ Future<ParsedCommand> parseCommand(String raw) async {
   final itemNorms = [for (final it in items) norm('${it['name']}')].where((e) => e.isNotEmpty).toList();
 
   // --- table name spoken in the same sentence: "اسم التربيزة المعلم" / "واسم التربيزة المعلم"
-  // This must run BEFORE the customer patterns, otherwise "اسم التربيزة" is read as a customer.
-  // "ترابيزة جديدة باسم المعلم": the name belongs to the NEW table, not to a customer.
+  // His tables are a fixed set, so a name he gives is the customer name on the table,
+  // never the name of a table. These clauses run BEFORE the customer patterns,
+  // otherwise "اسم التربيزة" is read as an item.
   final tNewNameRe = RegExp(
       r'(?:ترابيزه|تربيزه|طاوله|طاولة|طربيزه|ترابيزة)\s*(?:جديده|جديدة|جديد)\s*(?:و\s*)?(?:باسم|باسمها|اسمها|اسمه|سميها|سمي|اسم)\s+(.+)$');
   final tnn = tNewNameRe.firstMatch(text);
@@ -170,9 +274,9 @@ Future<ParsedCommand> parseCommand(String raw) async {
     }
     rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
     if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
-      cmd.tableName = _fromRaw(raw, rest);
+      cmd.customer = _fromRaw(raw, rest);
     }
-    // drop only the naming part, keep "ترابيزة جديدة" for the new-table detector
+    // drop only the naming part, keep "ترابيزة جديدة" for the fixed-table rule
     text = text.replaceFirst(tnn.group(1)!.trim(), ' ');
     text = text.replaceAll(RegExp(r'(?:و\s*)?(?:باسم|باسمها|اسمها|اسمه|سميها|سمي|اسم)\s*'), ' ');
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -189,7 +293,7 @@ Future<ParsedCommand> parseCommand(String raw) async {
     }
     rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
     if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
-      cmd.tableName = _fromRaw(raw, rest);
+      cmd.customer = _fromRaw(raw, rest);
     }
     // drop the whole clause from the text so its words never become items
     final cut = tnm.group(1)!.trim();
@@ -249,76 +353,46 @@ Future<ParsedCommand> parseCommand(String raw) async {
   // --- "شيل الشاي" / "امسح القهوة"
   if (RegExp(r'^(شيل|امسح|الغي|احذف|نشيل)').hasMatch(text)) cmd.removeMode = true;
 
+  // --- which table does he mean? Resolve it BEFORE any create decision:
+  // an existing table always wins, and a table is only created when he explicitly
+  // asks for one ("ضيف ترابيزة") and no table in the sentence matches.
+  final table = matchTable(text, tables);
+
   // --- explicit create only: "ضيف ترابيزة" / "زود ترابيزة" / "ترابيزة زيادة"
   final explicitAdd = RegExp(r'(?:ضيف|زود|اضف|أضف|اعمل)\s*(?:لي|لنا)?\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)').hasMatch(text) ||
       RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(?:زياده|كمان|اضافيه|جديده اضافيه)').hasMatch(text);
 
   // --- "على ترابيزة جديدة": his cafe has a fixed set of tables, so the word "جديدة"
-  // in an open/add-order sentence is noise. Only an explicit add creates a table.
-  if (RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)').hasMatch(text) ||
-      RegExp(r'(جديده|جديدة)\s*(ترابيزه|طاوله)').hasMatch(text)) {
-    cmd.newTable = explicitAdd;
-    cmd.addTable = explicitAdd;
-    if (!explicitAdd) cmd.askWhich = true;
-    text = text.replaceAll(RegExp(r'(علي|على|في)?\s*(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)'), ' ');
-    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    // "ترابيزة جديدة باسم المعلم" / "سميها المعلم": on a NEW table this names the table itself
-    if (cmd.tableName.isEmpty) {
-      final nm2 = RegExp(r'^(?:و\s*)?(?:اسمها|اسمه|باسم|باسمها|باسمه|سميها|سمي)\s+(.+)$').firstMatch(text);
-      if (nm2 != null) {
-        var rest = nm2.group(1)!.trim();
-        const stops = [' و ', ' علي ', ' على ', ' فيها '];
-        for (final st in stops) {
-          final i = rest.indexOf(st);
-          if (i > 0) rest = rest.substring(0, i);
-        }
-        rest = rest.replaceAll(RegExp(r'^و\s+'), '').trim();
-        if (rest.isNotEmpty && _looksLikeName(rest, itemNorms)) {
-          cmd.tableName = _fromRaw(raw, rest);
-          text = text.replaceFirst(nm2.group(1)!.trim(), ' ');
-          text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-        }
-      }
-    }
-  }
+  // in an open/add-order sentence is noise: it means "a table" and the app asks which one.
+  final saidNew = RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)').hasMatch(text) ||
+      RegExp(r'(جديده|جديدة)\s*(ترابيزه|طاوله)').hasMatch(text);
 
-  if (explicitAdd && !cmd.newTable) {
+  if (explicitAdd && table == null) {
+    // he asked for a table and nothing matches: create one
     cmd.newTable = true;
     cmd.addTable = true;
+    final asked = RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(?:رقم\s*)?(\S+)').firstMatch(text);
+    final n = asked == null ? null : numberOf(asked.group(1)!);
+    if (n != null && n > 0) cmd.newNumber = n;
+  }
+  if (explicitAdd) {
+    // "ضيف ترابيزة ٣ شاي" resolved to table 3: this adds to it, never creates a 21st
     text = text.replaceAll(RegExp(r'(?:ضيف|زود|اضف|أضف|اعمل)\s*(?:لي|لنا)?\s*(?:ال)?(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*'), ' ');
+    text = text.replaceAll(RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(?:زياده|كمان|اضافيه|جديده اضافيه)\s*'), ' ');
+    // the number that named the table is not a quantity
+    if (table != null) {
+      final tn = tableNo('${table['name']}');
+      if (tn > 0) text = text.replaceFirst(RegExp('(^| )$tn( |\$)'), ' ');
+    }
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+  if (saidNew) {
+    text = text.replaceAll(RegExp(r'(علي|على|في)?\s*(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة)\s*(جديده|جديد|فاضيه|فارغه|جديدة)'), ' ');
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
-  // table detection
-  Map<String, Object?>? table;
-  if (!cmd.newTable) {
-    // whole-name match only: "ترابيزه 2" must never match inside "ترابيزه 20"
-    var best = 0;
-    for (final tb in tables) {
-      final n = norm('${tb['name']}');
-      if (n.isEmpty || n.length <= best) continue;
-      final re = RegExp('(^| )${RegExp.escape(n)}( |\$)');
-      if (re.hasMatch(' $text ')) {
-        table = tb;
-        best = n.length;
-      }
-    }
-  }
-  if (table == null) {
-    final m = RegExp(r'(?:ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|table)\s*(?:رقم\s*)?(\S+)').firstMatch(text);
-    if (m != null) {
-      final num_ = numberOf(m.group(1)!);
-      if (num_ != null) {
-        for (final tb in tables) {
-          final n = norm('${tb['name']}');
-          if (RegExp('(^| )$num_\$').hasMatch(n) && !n.contains('بلاي') && !n.contains('بلي')) table = tb;
-        }
-        table ??= tables.cast<Map<String, Object?>?>().firstWhere((tb) => '${tb!['id']}' == 'table$num_', orElse: () => null);
-      }
-    }
-  }
   cmd.table = table;
-  if (table == null && RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة|طاوله)').hasMatch(text) && !cmd.newTable) {
+  if (table == null && !cmd.newTable && (saidNew || RegExp(r'(ترابيزه|تربيزه|طاوله|طربيزه|ترابيزة|طاولة|طاوله)').hasMatch(text))) {
     cmd.askWhich = true;
   }
   // queries
@@ -739,6 +813,58 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Future<Map<String, Object?>?> _tableById(String? id) async =>
       id == null ? null : await Db.one('SELECT * FROM tables_config WHERE id=?', [id]);
 
+  /// The table with this number, whatever it is called ("3" or "ترابيزة ٣").
+  Future<Map<String, Object?>?> _tableByNumber(int n) async {
+    final tables = await Db.q("SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1 ORDER BY CAST(sort_order AS INTEGER), name");
+    for (final t in tables) {
+      if (tableNo('${t['name']}') == n) return t;
+    }
+    for (final t in tables) {
+      if ('${t['id']}' == 'table$n') return t;
+    }
+    return null;
+  }
+
+  /// The same permission keys the screens use (can() in main.dart).
+  /// The assistant can never do more than the logged-in user may do by hand.
+  bool canAny(List<String> keys) => keys.any(can);
+
+  List<String> permsFor(String kind, [String query = '']) {
+    switch (kind) {
+      case 'salary':
+        return ['add_salaries'];
+      case 'expense':
+        return ['add_expenses'];
+      case 'query':
+        switch (query) {
+          case 'sales':
+          case 'sales_y':
+          case 'summary':
+          case 'summary_y':
+          case 'top':
+            return ['view_sales', 'view_reports'];
+          case 'expenses':
+          case 'expenses_y':
+            return ['view_expenses', 'view_reports'];
+          case 'salary':
+            return ['view_salaries'];
+          case 'low':
+            return ['view_inventory'];
+          case 'drawer':
+            return ['view_shift_reports', 'view_pos'];
+          default:
+            return ['view_pos'];
+        }
+      default:
+        return ['view_pos'];
+    }
+  }
+
+  void notAllowed(List<String> keys) {
+    final label = keys.map((k) => permLabels[k]).whereType<String>().join(' أو ');
+    say('معلش يا ${Session.name}، العملية دي محتاجة صلاحية «$label». كلم المدير يفعّلها لك.', keys: []);
+  }
+
   Future<void> handle(String t) async {
     final n = norm(t);
     // follow-up: pending order waiting for a table
@@ -746,6 +872,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       final c2 = await parseCommand(t);
       if (c2.newTable) {
         pending!.newTable = true;
+        pending!.newNumber = c2.newNumber;
         if (c2.customer.isNotEmpty) pending!.customer = c2.customer;
         return confirmOrder(pending!);
       }
@@ -757,7 +884,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       // a bare number answers "على أنهي طاولة؟"
       final only = int.tryParse(n);
       if (only != null) {
-        final tb = await Db.one('SELECT * FROM tables_config WHERE name=?', ['$only']);
+        final tb = await _tableByNumber(only);
         if (tb != null) {
           pending!.table = tb;
           return confirmOrder(pending!);
@@ -767,6 +894,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
         pending!.customer = c2.customer;
         return confirmOrder(pending!);
       }
+      // "ترابيزة جديدة" is not a table: ask again instead of inventing one
+      if (c2.askWhich) return askTable(pending!);
     }
     if (RegExp(r'^(لا|الغي|الغاء|كنسل|سيبك)').hasMatch(n)) {
       pending = null;
@@ -816,6 +945,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
     if (!cmd.newTable && cmd.table == null && lastTableId != null && (cmd.kind == 'order' || cmd.kind == 'unknown') && RegExp(r'(عليها|عليه|نفسها|كمان|كمل|ضيف علي)').hasMatch(n)) {
       cmd.table = await _tableById(lastTableId);
     }
+    // every action runs on the logged-in user's own permissions: no more, no less
+    final need = permsFor(cmd.kind, cmd.query);
+    if (!canAny(need)) return notAllowed(need);
     switch (cmd.kind) {
       case 'order':
         pending = cmd;
@@ -904,55 +1036,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   /// Optional AI mode: turns free speech into a command. Returns null when AI is off or fails.
-  /// Builds a command from an AI answer (also used for learned sentences, without calling the AI).
-  Future<ParsedCommand?> _fromPayload(Map<String, dynamic> res) async {
-    final cmd = ParsedCommand();
-    final items = await Db.q('SELECT * FROM items');
-    final tables = await Db.q('SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1');
-    final cust = '${res['customer'] ?? ''}'.trim();
-    if (cust.isNotEmpty && cust != 'null') cmd.customer = cust;
-    if (res['new_table'] == true) cmd.newTable = true;
-    final tnmAi = '${res['table_name'] ?? ''}'.trim();
-    if (tnmAi.isNotEmpty && tnmAi != 'null') cmd.tableName = tnmAi;
-    final tname = norm('${res['table'] ?? ''}');
-    if (!cmd.newTable && tname.isNotEmpty && tname != 'null') {
-      final hit = tables.where((x) => norm('${x['name']}') == tname).toList();
-      if (hit.isNotEmpty) cmd.table = hit.first;
-    }
-    final intent = '${res['intent'] ?? ''}';
-    if (intent == 'order') {
-      for (final l in (res['lines'] as List? ?? [])) {
-        final nm = norm('${(l as Map)['item'] ?? ''}');
-        final hit = items.where((x) => norm('${x['name']}') == nm).toList();
-        if (hit.isEmpty) continue;
-        cmd.lines.add(OrderLine(hit.first, int.tryParse('${l['qty'] ?? 1}') ?? 1));
-      }
-      if (cmd.lines.isEmpty) return null;
-      cmd.kind = 'order';
-      return cmd;
-    }
-    if (intent == 'open_new') {
-      cmd.kind = 'open_new';
-      return cmd;
-    }
-    if (intent == 'open' && cmd.table != null) {
-      cmd.kind = 'open';
-      return cmd;
-    }
-    if (intent == 'customer' && cmd.customer.isNotEmpty) {
-      cmd.kind = 'customer';
-      cmd.arg = cmd.customer;
-      if (cmd.table == null && !cmd.newTable) cmd.newTable = true;
-      return cmd;
-    }
-    final q = '${res['query'] ?? ''}';
-    if (intent == 'query' && q.isNotEmpty && q != 'null') {
-      cmd.kind = 'query';
-      cmd.query = q;
-      return cmd;
-    }
-    return null;
-  }
+  Future<ParsedCommand?> _fromPayload(Map<String, dynamic> res) => commandFromPayload(res);
 
   /// A sentence the AI already taught us: answered from the local store, no AI call.
   Future<ParsedCommand?> learnedCommand(String text) async {
@@ -974,16 +1058,20 @@ class _AssistantSheetState extends State<AssistantSheet> {
     return cmd;
   }
 
-  /// Never invent a table: ask one short question with buttons.
+  /// Never invent a table: list every table with its free/busy mark and let him pick.
   Future<void> askTable(ParsedCommand cmd) async {
-    final open = await Db.q('SELECT DISTINCT o.table_id id, (SELECT name FROM tables_config x WHERE x.id=o.table_id) name FROM orders o ORDER BY name LIMIT 4');
+    final tables = await Db.q("SELECT * FROM tables_config WHERE COALESCE(is_active,1)=1 ORDER BY CAST(sort_order AS INTEGER), name");
+    final occ = {for (final r in await Db.q('SELECT table_id, COUNT(*) c FROM orders GROUP BY table_id')) '${r['table_id']}': int0(r['c'])};
+    final rent = {for (final r in await Db.q("SELECT table_id FROM rental_tables WHERE status='active'")) '${r['table_id']}'};
+    bool busy(Map<String, Object?> t) => (occ['${t['id']}'] ?? 0) > 0 || rent.contains('${t['id']}');
     final what = cmd.lines.isNotEmpty
         ? 'فهمت ${cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ')}. على أنهي طاولة؟'
         : (cmd.customer.isNotEmpty ? 'أحط ${cmd.customer} على أنهي طاولة؟' : 'على أنهي طاولة؟');
+    if (tables.isEmpty) return say('مفيش طاولات متعرفة. ضيفها من إعدادات الطاولات الأول.', keys: ['not_understood']);
     final acts = <(String, VoidCallback)>[
-      for (final t in open)
+      for (final t in tables)
         (
-          'ترابيزة ${t['name']}',
+          '${t['name']} ${busy(t) ? '• مشغولة' : '✓ فاضية'}',
           () async {
             final tb = await Db.one('SELECT * FROM tables_config WHERE id=?', [t['id']]);
             if (tb == null) return;
@@ -993,9 +1081,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
             return confirmOrder(cmd);
           }
         ),
-      if (cmd.lines.isNotEmpty || cmd.kind == 'open_new')
+      // creating is offered only when he explicitly asked to add a table
+      if (cmd.addTable)
         (
-          'ترابيزة جديدة',
+          'ضيف طاولة جديدة',
           () async {
             cmd.newTable = true;
             cmd.table = null;
@@ -1007,10 +1096,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> confirmOrder(ParsedCommand cmd) async {
+    if (!canAny(permsFor('order'))) return notAllowed(permsFor('order'));
     final desc = cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ');
     final who = cmd.customer.isEmpty ? '' : ' باسم ${cmd.customer}';
-    final tName = cmd.tableName.isEmpty ? '' : ' اسمها ${cmd.tableName}';
-    final where = cmd.newTable ? 'طاولة جديدة$tName$who' : '${cmd.table?['name']}$who';
+    final where = cmd.newTable ? 'طاولة جديدة$who' : '${cmd.table?['name']}$who';
     final head = cmd.lines.isEmpty ? 'هفتح $where' : 'هضيف $desc على $where';
     say('$head. أأكد؟',
         keys: ['adding'],
@@ -1022,7 +1111,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
               pending = null;
               var table = cmd.table;
               if (cmd.newTable) {
-                table = await createTable(name: cmd.tableName);
+                table = await createTable(number: cmd.newNumber);
                 cmd.newTable = false;
                 cmd.table = table;
               }
@@ -1060,6 +1149,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
 
   /// "شيل الشاي" / "امسح القهوة": reduces or deletes order lines on the table.
   Future<void> removeLines(ParsedCommand cmd) async {
+    if (!canAny(permsFor('order'))) return notAllowed(permsFor('order'));
     var table = cmd.table;
     table ??= await _tableById(lastTableId);
     if (table == null) return say('قول على أنهي طاولة أشيل منها.', keys: ['not_understood']);
@@ -1088,6 +1178,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> paySalaryByName(String name) async {
+    if (!canAny(permsFor('salary'))) return notAllowed(permsFor('salary'));
     if (Session.shift == null) return say('افتح وردية الأول.', keys: ['no_shift']);
     final emps = await Db.q('SELECT * FROM salary_employees');
     final n = norm(name);
@@ -1117,6 +1208,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> addExpenseByVoice(String desc, double amount) async {
+    if (!canAny(permsFor('expense'))) return notAllowed(permsFor('expense'));
     if (Session.shift == null) return say('افتح وردية الأول.', keys: ['no_shift']);
     if (amount <= 0 || desc.isEmpty) return say('محتاج وصف المصروف والمبلغ. مثال: سجل مصروف كهربا 200', keys: ['not_understood']);
     say('هسجل مصروف $desc بمبلغ ${money(amount)}. أأكد؟', keys: ['adding'], tail: '$desc $amount', actions: [
@@ -1136,6 +1228,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> setCustomerByVoice(Map<String, Object?>? table, String name) async {
+    if (!canAny(permsFor('customer'))) return notAllowed(permsFor('customer'));
     var t = table;
     t ??= await _tableById(lastTableId);
     if (t == null) return say('قول رقم الطاولة كمان. مثال: عميل ترابيزة 3 اسمه محمد', keys: ['not_understood']);

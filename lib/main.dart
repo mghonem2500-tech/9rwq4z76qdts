@@ -12,6 +12,7 @@ import 'pages2.dart';
 import 'pages3.dart';
 import 'home.dart';
 import 'assistant.dart';
+import 'assistant_ai.dart';
 import 'updater.dart';
 import 'native.dart';
 import 'firstrun.dart';
@@ -41,6 +42,11 @@ Future<void> main() async {
     return;
   }
   await Sync.ensureDefaults();
+  // The AI key must never travel to the server: older builds kept it in the synced
+  // settings table. Move it to local storage and drop the synced rows.
+  try {
+    await AiConfig.moveOffSync();
+  } catch (_) {}
   await Sync.loadAuth();
   await Sync.loadUploadNote();
   Widget home = const LoginPage();

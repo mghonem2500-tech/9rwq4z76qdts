@@ -164,20 +164,60 @@ class AiConfig {
   String key = '';
   String resolved = ''; // the real API model id, discovered from the key
 
+  // The API key is a secret and must never reach the server: it lives in app_kv,
+  // which is local to this phone. `settings` syncs, so the key never goes there.
+  static const keyKv = 'ai_key';
+  static const modelKv = 'ai_model_id';
+
   static Future<AiConfig> load() async {
     final c = AiConfig();
     c.on = await getSetting('ai_enabled', '0') == '1';
     c.family = await getSetting('ai_family', 'gemma4');
-    c.key = await getSetting('ai_key', '');
-    c.resolved = await getSetting('ai_model_id', '');
+    c.key = await Db.kv(keyKv) ?? '';
+    c.resolved = await Db.kv(modelKv) ?? '';
+    // A key saved by an older build (which wrote it into the synced settings table)
+    // is adopted locally so it keeps working, then dropped from the synced table.
+    if (c.key.trim().isEmpty) {
+      final legacy = '${(await Db.one('SELECT value FROM settings WHERE `key`=?', [keyKv]))?['value'] ?? ''}'.trim();
+      if (legacy.isNotEmpty) {
+        c.key = legacy;
+        await Db.setKv(keyKv, legacy);
+      }
+    }
+    if (c.resolved.trim().isEmpty) {
+      final legacy = '${(await Db.one('SELECT value FROM settings WHERE `key`=?', [modelKv]))?['value'] ?? ''}'.trim();
+      if (legacy.isNotEmpty) {
+        c.resolved = legacy;
+        await Db.setKv(modelKv, legacy);
+      }
+    }
     return c;
   }
 
   Future<void> save() async {
     await putSetting('ai_enabled', on ? '1' : '0');
     await putSetting('ai_family', family);
-    await putSetting('ai_key', key.trim());
-    await putSetting('ai_model_id', resolved);
+    await Db.setKv(keyKv, key.trim());
+    await Db.setKv(modelKv, resolved);
+  }
+
+  /// One-time repair for phones that already pushed the key: copy it into local
+  /// storage and delete the synced rows so the server (and the other phone) drops it.
+  static Future<bool> moveOffSync() async {
+    var touched = false;
+    try {
+      final rows = await Db.q('SELECT `key`, value FROM settings WHERE `key` IN (?,?)', [keyKv, modelKv]);
+      for (final r in rows) {
+        final k = '${r['key']}';
+        final v = '${r['value'] ?? ''}'.trim();
+        if (v.isNotEmpty && ((await Db.kv(k)) ?? '').trim().isEmpty) await Db.setKv(k, v);
+      }
+      if (rows.isNotEmpty) {
+        await Db.delete('settings', '`key` IN (?,?)', [keyKv, modelKv]);
+        touched = true;
+      }
+    } catch (_) {}
+    return touched;
   }
 
   bool get ready => on && key.trim().isNotEmpty;

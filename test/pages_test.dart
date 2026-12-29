@@ -135,22 +135,21 @@ void main() {
     // real-phone bug: items + a table NAME (not a customer) in one sentence.
     // His fixed set of tables means "جديدة" never creates one any more: it asks which table.
     c = await parseCommand('افتح تربيزه جديده وحط فيها 2 $n0 واسم التربيزه المعلم');
-    print('table-name parse: kind=${c.kind} newTable=${c.newTable} askWhich=${c.askWhich} tableName=${c.tableName} customer=${c.customer}');
+    print('table-name parse: kind=${c.kind} newTable=${c.newTable} askWhich=${c.askWhich} customer=${c.customer}');
     expect(c.newTable, isFalse);
     expect(c.addTable, isFalse);
-    expect(c.tableName, 'المعلم');
-    expect(c.customer, '');
+    // a name he gives is the customer name on the table, never a table name
+    expect(c.customer, 'المعلم');
     expect(c.lines.firstWhere((l) => l.item['name'] == n0).qty, 2);
 
     c = await parseCommand('$n0 على ترابيزة جديدة باسم المعلم');
     expect(c.newTable, isFalse);
-    expect(c.tableName, 'المعلم');
-    expect(c.customer, '');
+    expect(c.customer, 'المعلم');
     expect(c.lines, isNotEmpty);
 
     // a sentence must never be stored as a name
     c = await parseCommand('ترابيزة جديدة باسم $n0 وشاي كتير');
-    expect(c.tableName, '');
+    expect(c.customer, '');
 
     // his rule: a fixed set of tables. "افتح ترابيزة جديدة" must not create a 34th.
     final before = (await Db.q('SELECT id FROM tables_config')).length;
