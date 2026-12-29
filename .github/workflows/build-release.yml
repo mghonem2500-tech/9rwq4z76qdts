@@ -50,7 +50,7 @@ jobs:
             exit 1
           fi
           flutter pub get
-          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart test/assistant_tables_test.dart
+          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart test/assistant_tables_test.dart test/settings_key_sync_test.dart
           flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
           cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000006_public.apk
 

@@ -34,7 +34,7 @@ class Db {
   static final changes = ValueNotifier<int>(0);
 
   /// Bump when a migration is added. 0/1 = builds up to v20 (user_version was never set).
-  static const schemaVersion = 5;
+  static const schemaVersion = 6;
 
   /// Tables that sync to the server. Each one carries an updated_at stamp (set on every local write)
   /// so a pull can ask only for rows newer than the last cursor.
@@ -136,6 +136,11 @@ class Db {
     await d.execute('DELETE FROM sync_queue WHERE done=1');
     await d.execute('DELETE FROM sync_queue WHERE done=0 AND id NOT IN (SELECT MAX(id) FROM sync_queue WHERE done=0 GROUP BY tbl, row_id)');
     await d.execute('CREATE INDEX IF NOT EXISTS sync_queue_ix ON sync_queue (tbl, row_id, done)');
+    // v6: a queue entry that the server refuses must not sit there forever. Every failed
+    // attempt is counted, so a stuck row can be dropped after a bounded number of tries.
+    try {
+      await d.execute('ALTER TABLE sync_queue ADD COLUMN attempts INTEGER DEFAULT 0');
+    } catch (_) {}
     await d.execute('CREATE TRIGGER IF NOT EXISTS sync_queue_dedupe BEFORE INSERT ON sync_queue BEGIN DELETE FROM sync_queue WHERE done=0 AND tbl=NEW.tbl AND row_id IS NEW.row_id; END');
     // v4: incremental sync. Every synced row gets a modified stamp; deletes leave a tombstone so they can travel.
     await d.execute('CREATE TABLE IF NOT EXISTS tombstones (tbl TEXT NOT NULL, row_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tbl, row_id))');

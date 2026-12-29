@@ -36,12 +36,16 @@ void main() {
     expect((await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'], n1);
     // server: shifts always 400, everything else ok
     final store = <String, int>{};
+    var failExpenses = false;
     final srv = await HttpServer.bind('127.0.0.1', 0);
     srv.listen((req) async {
       final t = req.uri.pathSegments.last;
       final body = await utf8.decoder.bind(req).join();
       if (req.method == 'POST') {
-        if (t == 'shifts') {
+        if (t == 'expenses' && failExpenses) {
+          req.response.statusCode = 500;
+          req.response.write('{"message":"boom"}');
+        } else if (t == 'shifts') {
           req.response.statusCode = 400;
           req.response.write('{"code":"22P02","message":"invalid input syntax for type bigint"}');
         } else {
@@ -62,14 +66,32 @@ void main() {
     expect(Sync.failedTables.keys, contains('shifts'));
     expect(Sync.plainError(), contains('shifts'));
     expect(store['items'], items, reason: 'other tables still upload');
+    // 22P02 is a refusal the server will repeat: the shifts rows are dropped instead of
+    // sitting in the queue forever, so «بيانات مستنية الرفع» can never stay stuck.
     final left = (await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'] as int;
-    final shiftsQ = (await Db.q("SELECT COUNT(*) n FROM sync_queue WHERE done=0 AND tbl='shifts'")).first['n'] as int;
-    expect(left, shiftsQ, reason: 'only the stuck table stays queued');
-    // taps while stuck never grow the queue
-    await Sync.run(force: true);
-    await Sync.run(force: true);
-    expect((await Db.q('SELECT COUNT(*) n FROM sync_queue WHERE done=0')).first['n'], left);
+    expect(left, 0, reason: 'a refused table is dropped, not left queued forever');
     expect(left < before, true);
+    expect(Sync.dropped.value, contains('shifts'));
+    final log = await Db.q("SELECT * FROM activity_logs WHERE action_key='sync.dropped'");
+    expect(log, isNotEmpty, reason: 'the drop leaves a line he can see');
+    // a transient failure is retried a bounded number of times, then dropped too
+    await Db.insert('expenses', {
+      'id': 'exp_x1',
+      'description': 'test',
+      'amount': 5.0,
+      'time': ts(DateTime.now()),
+      'business_date': bizDate(),
+      'cashier': 't',
+      'month': 12,
+      'year': '2026'
+    });
+    failExpenses = true;
+    for (var i = 0; i < 7; i++) {
+      await Sync.run(force: true);
+    }
+    expect((await Db.q("SELECT COUNT(*) n FROM sync_queue WHERE done=0 AND tbl='expenses'")).first['n'], 0,
+        reason: 'a bounded number of retries, then the op is dropped');
+    expect(Sync.dropped.value, contains('expenses'));
     await srv.close(force: true);
   }, timeout: const Timeout(Duration(seconds: 120)));
 }

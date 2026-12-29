@@ -454,6 +454,53 @@ class Sync {
   /// Tables that failed in the current run (table -> short reason). A failed table never blocks the others.
   static final failedTables = <String, String>{};
 
+  /// A refusal the server will never change its mind about (permissions, a missing
+  /// table, a missing column, a type mismatch). Retrying these forever is what left
+  /// «بيانات مستنية الرفع» stuck on the phone.
+  static bool _permanent(Object err) {
+    final s = '$err';
+    return s.contains('42501') ||
+        s.contains(' 401') ||
+        s.contains(' 403') ||
+        s.contains('PGRST205') ||
+        s.contains('PGRST204') ||
+        s.contains(' 404') ||
+        s.contains('42703') ||
+        s.contains('22P02') ||
+        s.contains('23502');
+  }
+
+  /// How many times a transient failure may be retried before its rows are dropped.
+  static const _maxAttempts = 5;
+
+  /// Drops the queued rows of one table and leaves one clear line in the activity log,
+  /// so a stuck table can never wedge the queue (or the pending counter) for good.
+  static Future<void> _dropQueued(String table, String reason) async {
+    try {
+      final n = int0((await Db.one('SELECT COUNT(*) n FROM sync_queue WHERE done=0 AND tbl=?', [table]))?['n']);
+      if (n == 0) return;
+      await Db.d.rawUpdate('UPDATE sync_queue SET done=1 WHERE done=0 AND tbl=?', [table]);
+      try {
+        await Db.d.insert('activity_logs', {
+          'module': 'sync',
+          'action_key': 'sync.dropped',
+          'title': 'مزامنة: وقفت محاولة رفع $n صف',
+          'description': '$table — $reason',
+          'entity_type': table,
+          'entity_id': '',
+          'user_id': '',
+          'username': 'sync',
+          'business_date': bizDate(),
+          'created_at': ts(DateTime.now()),
+        });
+      } catch (_) {}
+      dropped.value = '$table: $reason';
+    } catch (_) {}
+  }
+
+  /// The last table whose queued rows were dropped, so the sync screen can say so once.
+  static final dropped = ValueNotifier<String>('');
+
   static String _why(Object err) {
     final s = '$err';
     if (s.contains('consumption') || s.contains('Consumption')) return 'استهلاك محتاج مراجعة عشان البيانات متتكررش';
@@ -627,6 +674,16 @@ class Sync {
         } catch (err) {
           failedTables[t] = _why(err);
           lastError = '$t: $err';
+          // A queue entry must never be forever: a refusal the server will repeat is
+          // dropped at once, anything else gets a bounded number of tries.
+          if (_permanent(err)) {
+            await _dropQueued(t, 'السيرفر رفض العملية (${_why(err)})');
+          } else {
+            await Db.d.rawUpdate('UPDATE sync_queue SET attempts=COALESCE(attempts,0)+1 WHERE done=0 AND tbl=?', [t]);
+            final over = int0((await Db.one(
+                'SELECT COUNT(*) n FROM sync_queue WHERE done=0 AND tbl=? AND COALESCE(attempts,0)>=?', [t, _maxAttempts]))?['n']);
+            if (over > 0) await _dropQueued(t, 'فشلت $_maxAttempts مرات (${_why(err)})');
+          }
         }
       }
     }

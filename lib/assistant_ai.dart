@@ -202,7 +202,10 @@ class AiConfig {
   }
 
   /// One-time repair for phones that already pushed the key: copy it into local
-  /// storage and delete the synced rows so the server (and the other phone) drops it.
+  /// storage, then blank the synced row.
+  /// The row is overwritten with an empty value, never deleted: the server's key is
+  /// allowed to update settings but not to delete rows, so a DELETE would fail on
+  /// every sync and leave the queue stuck. Blanking travels as a normal update.
   static Future<bool> moveOffSync() async {
     var touched = false;
     try {
@@ -210,10 +213,9 @@ class AiConfig {
       for (final r in rows) {
         final k = '${r['key']}';
         final v = '${r['value'] ?? ''}'.trim();
-        if (v.isNotEmpty && ((await Db.kv(k)) ?? '').trim().isEmpty) await Db.setKv(k, v);
-      }
-      if (rows.isNotEmpty) {
-        await Db.delete('settings', '`key` IN (?,?)', [keyKv, modelKv]);
+        if (v.isEmpty) continue;
+        if (((await Db.kv(k)) ?? '').trim().isEmpty) await Db.setKv(k, v);
+        await Db.update('settings', {'value': ''}, '`key`=?', [k]);
         touched = true;
       }
     } catch (_) {}
