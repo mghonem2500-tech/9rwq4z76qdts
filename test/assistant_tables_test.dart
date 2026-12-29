@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:cafe_cashier/assistant.dart';
 import 'package:cafe_cashier/assistant_ai.dart';
 import 'package:cafe_cashier/core.dart';
+import 'package:cafe_cashier/home.dart';
+import 'package:cafe_cashier/tables.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
@@ -134,6 +136,39 @@ void main() {
     expect(rows.length, greaterThanOrEqualTo(21));
     final occ = {for (final r in await Db.q('SELECT table_id, COUNT(*) c FROM orders GROUP BY table_id')) '${r['table_id']}': int0(r['c'])};
     expect(occ.isEmpty, isTrue, reason: 'nothing is occupied in this fixture');
+  });
+
+  test('closing a table clears the customer name', () async {
+    await Db.insert('shifts', {
+      'shift_id': 'SH_T2',
+      'cashier_name': 'test',
+      'start_time': ts(DateTime.now()),
+      'status': 'open',
+      'start_cash': 0.0,
+      'shift_type': 'cashier',
+      'business_date': bizDate(),
+      'cashier_id': 1
+    }, idCol: 'shift_id');
+    await Session.loadShift();
+    expect(Session.shift, isNotNull);
+    final item = (await Db.one("SELECT * FROM items WHERE name='قهوة'"))!;
+    await Db.update('tables_config', {'customer_name': 'الكابتن'}, 'id=?', ['table4'], rowId: 'table4');
+    expect(await addOrderLine('table4', item, 2), isNull);
+    final err = await closeTable('table4', 'ترابيزة ٤', 'cash', await Db.q("SELECT * FROM orders WHERE table_id='table4'"), null);
+    expect(err, isNull);
+    final t = await Db.one('SELECT customer_name FROM tables_config WHERE id=?', ['table4']);
+    expect('${t?['customer_name']}', '', reason: 'a closed table comes back free, with no customer left on it');
+  });
+
+  test('removing the last line clears the customer name too', () async {
+    final item = (await Db.one("SELECT * FROM items WHERE name='شاي'"))!;
+    await Db.update('tables_config', {'customer_name': 'أحمد'}, 'id=?', ['table5'], rowId: 'table5');
+    expect(await addOrderLine('table5', item, 1), isNull);
+    final row = await Db.one("SELECT * FROM orders WHERE table_id='table5'");
+    await Db.delete('orders', 'id=?', [row!['id']], rowId: '${row['id']}');
+    await clearCustomerIfEmpty('table5');
+    final t = await Db.one('SELECT customer_name FROM tables_config WHERE id=?', ['table5']);
+    expect('${t?['customer_name']}', '', reason: 'an empty table must not keep a customer name');
   });
 }
 

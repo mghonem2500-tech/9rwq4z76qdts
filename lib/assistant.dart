@@ -1169,6 +1169,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
               await Db.update('orders', {'quantity': left}, 'id=?', [row['id']], rowId: '${row['id']}');
             }
           }
+          await clearCustomerIfEmpty('${t['id']}');
           lastTableId = '${t['id']}';
           say('تمام، شلت $desc من ${t['name']}.', keys: ['ok']);
         }

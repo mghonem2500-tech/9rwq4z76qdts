@@ -460,6 +460,7 @@ class _TableDetailState extends State<TableDetail> {
     if (q <= 0) {
       if (!Session.isManager && !await confirmDlg(context, 'حذف الصنف من الطلب؟ (الكاشير يحتاج موافقة المدير في النظام القديم)')) return;
       await Db.delete('orders', 'id=?', [o['id']]);
+      await clearCustomerIfEmpty(widget.tableId);
     } else {
       await Db.update('orders', {'quantity': q}, 'id=?', [o['id']]);
     }
@@ -535,6 +536,7 @@ class _TableDetailState extends State<TableDetail> {
     if (r == null) return;
     if (!await confirmDlg(context, 'إلغاء الإيجار بدون حساب؟')) return;
     await Db.update('rental_tables', {'status': 'cancelled'}, 'id=?', [r['id']]);
+    await clearCustomerIfEmpty(widget.tableId);
     await load();
   }
 
@@ -933,6 +935,20 @@ class _TableDetailState extends State<TableDetail> {
       ]),
     );
   }
+}
+
+/// A table with nothing on it has no customer: when its last order line goes, or a
+/// rental is cancelled, the customer name goes with it, so a free table never shows a
+/// customer it no longer has. Closing a table clears the name inside closeTable().
+Future<void> clearCustomerIfEmpty(String tableId) async {
+  final left = await Db.one('SELECT COUNT(*) n FROM orders WHERE table_id=?', [tableId]);
+  if (int0(left?['n']) != 0) return;
+  final rent = await Db.one("SELECT COUNT(*) n FROM rental_tables WHERE table_id=? AND status='active'", [tableId]);
+  if (int0(rent?['n']) != 0) return;
+  final cfg = await Db.one('SELECT customer_name FROM tables_config WHERE id=?', [tableId]);
+  if ('${cfg?['customer_name'] ?? ''}'.trim().isEmpty) return;
+  await Db.update('tables_config', {'customer_name': ''}, 'id=?', [tableId], rowId: tableId);
+  await Db.update('orders', {'customer_name': ''}, 'table_id=?', [tableId]);
 }
 
 /// Close a table: write sales rows, consume raw materials, clear orders. Mirrors PHP TablesController.

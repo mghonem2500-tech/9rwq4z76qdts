@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cafe-cashier-1-0-5
+  group: cafe-cashier-1-0-6
   cancel-in-progress: false
 
 jobs:
@@ -52,13 +52,13 @@ jobs:
           flutter pub get
           flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart test/assistant_tables_test.dart
           flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
-          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000005_public.apk
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000006_public.apk
 
       - name: Upload the candidate APK for smoke testing
         uses: actions/upload-artifact@v4
         with:
-          name: cafe-cashier-1.0.5-candidate
-          path: cafe_cashier_update_v1000005_public.apk
+          name: cafe-cashier-1.0.6-candidate
+          path: cafe_cashier_update_v1000006_public.apk
           if-no-files-found: error
 
       - name: Build a test-only APK running behind a published version
@@ -79,8 +79,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.5 cafe_cashier_update_v1000005_public.apk \
-            --target "$GITHUB_SHA" --title 'v1.0.5' --notes 'القهوجي مبقاش يخترع طاولة: رقم الطاولة الموجود بيكسب دايماً، والاختيار بيعرض كل الطاولات فاضية/مشغولة. القهوجي شغال بصلاحيات اليوزر اللي عامل دخول بالظبط، ومفتاح الـ AI مبقاش بيتزامن مع السيرفر.' \
+          gh release create v1.0.6 cafe_cashier_update_v1000006_public.apk \
+            --target "$GITHUB_SHA" --title 'v1.0.6' --notes 'اسم العميل بيتمسح لوحده لما الطاولة تتقفل أو تتفرّغ، والطاولة ترجع فاضية جاهزة لعميل جديد. ومعاه تصليحات 1.0.5: القهوجي مبقاش يخترع طاولة، شغال بصلاحيات اليوزر، ومفتاح الـ AI مبقاش بيتزامن.' \
             --draft --prerelease --latest=false
 
   android:
@@ -99,7 +99,7 @@ jobs:
       - name: Download the exact publishable candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: cafe-cashier-1.0.5-candidate
+          name: cafe-cashier-1.0.6-candidate
       - name: Verify signed bytes and prepare Android emulator
         run: |
           aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -Vr | head -n 1)
@@ -139,8 +139,8 @@ jobs:
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
           adb install old-1.0.3.apk
-          adb install -r cafe_cashier_update_v1000005_public.apk
-          adb shell dumpsys package com.cafe.cafe_cashier | grep 'versionName=1.0.5'
+          adb install -r cafe_cashier_update_v1000006_public.apk
+          adb shell dumpsys package com.cafe.cafe_cashier | grep 'versionName=1.0.6'
           adb uninstall com.cafe.cafe_cashier
           adb install cafe_update_smoke_only.apk
           adb shell pm clear com.cafe.cafe_cashier
@@ -159,20 +159,20 @@ jobs:
                   adb('shell','uiautomator','dump','/sdcard/cafe-update.xml',timeout=8)
                   root=ET.fromstring(adb('exec-out','cat','/sdcard/cafe-update.xml'))
                   labels=[n.get('text') or n.get('content-desc') or '' for n in root.iter('node')]
-                  if any('نسخة جديدة (1.0.4)' in t for t in labels) and any('تحديث الآن' in t for t in labels) and any('بعدين' in t for t in labels):
+                  if any('نسخة جديدة (1.0.5)' in t for t in labels) and any('تحديث الآن' in t for t in labels) and any('بعدين' in t for t in labels):
                       capture('update-offered')
-                      print('PASS: running version code 1000002 offered the live GitHub v1.0.4 pre-release with Update and Later choices.')
+                      print('PASS: running version code 1000002 offered the live GitHub v1.0.5 pre-release with Update and Later choices.')
                       break
               except (sp.TimeoutExpired,sp.CalledProcessError,ET.ParseError): pass
               time.sleep(2)
           else:
               capture('update-not-offered')
-              raise SystemExit('Expected live v1.0.4 pre-release was not offered')
+              raise SystemExit('Expected live v1.0.5 pre-release was not offered')
           PY
       - name: Save the UI evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cafe-v105-updater-evidence
+          name: cafe-v106-updater-evidence
           path: evidence/*.png
           if-no-files-found: ignore
