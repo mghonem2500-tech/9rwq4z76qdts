@@ -4,7 +4,18 @@ import 'package:cafe_cashier/agent_llm.dart';
 import 'package:cafe_cashier/agent_memory.dart';
 import 'package:cafe_cashier/agent_tools.dart';
 import 'package:cafe_cashier/assistant_ai.dart'
-    show AiConfig, classifyFailure, failureMessage, googleError, pickFlash, pickGemma;
+    show
+        AgentFail,
+        AiConfig,
+        AiProbe,
+        classifyFailure,
+        failureMessage,
+        googleError,
+        knownFlashModels,
+        modelCandidates,
+        pickFlash,
+        pickGemma,
+        testAiConnection;
 import 'package:cafe_cashier/home.dart' show Prefs;
 import 'package:cafe_cashier/pages3.dart' show putSetting;
 import 'package:cafe_cashier/core.dart';
@@ -190,7 +201,7 @@ void main() {
     expect(AgentChat.resting(cfg, 'gemma4'), isFalse, reason: 'the working model is not punished');
   });
 
-  test('a model the key cannot reach fails over too', () async {
+  test('a 404 on the saved id walks the built-in table, with no list call', () async {
     await Db.setKv('ai_status_flash', '');
     await Db.setKv('ai_status_gemma', '');
     await putSetting('ai_enabled', '1');
@@ -198,9 +209,11 @@ void main() {
     await Db.setKv('ai_key', 'test-key');
     await Db.setKv('ai_model_flash', 'gemini-3.5-flash');
     await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    final asked = <String>[];
     late AgentChat chat;
     chat = AgentChat(streamer: (key, id, onText) async {
-      if (id.contains('gemini-3.5-flash')) {
+      asked.add(id);
+      if (id == 'gemini-3.5-flash') {
         chat.lastError = 'models/gemini-3.5-flash is not found for API version v1beta (HTTP 404)';
         return AgentRound.fail();
       }
@@ -208,12 +221,97 @@ void main() {
     });
     final turn = await chat.ask('كاش الدرج كام');
     expect(turn, isNotNull);
-    expect(turn!.answeredBy, 'Gemma 4');
+    expect(asked.first, 'gemini-3.5-flash', reason: 'the saved id is always tried first');
+    expect(asked.length, 2, reason: 'one dead id, then the next id this build knows');
+    expect(asked[1], knownFlashModels.first);
     final cfg = await AiConfig.load();
-    expect('${cfg.statusFor('gemini_flash')['reason']}', 'notFound',
-        reason: 'a 404 is a missing model, not a generic error');
-    expect(AgentChat.resting(cfg, 'gemini_flash'), isFalse,
-        reason: 'a 404 is fixed by re-resolving, not by sitting out');
+    expect(cfg.resolvedFor('gemini_flash'), knownFlashModels.first,
+        reason: 'the id that answered is the one saved for next time');
+  });
+
+  test('when every known id is gone the other model answers', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-9-nope');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('gemma')) return AgentRound(text: 'أهلاً');
+      chat.lastError = 'models/$id is not found for API version v1beta (HTTP 404)';
+      return AgentRound.fail();
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull);
+    expect(turn!.answeredBy, 'Gemma 4');
+  });
+
+  test('the connection test is a real round trip and never lists models', () async {
+    final asked = <String>[];
+    AiProbe.send = (id, key, body) async {
+      asked.add(id);
+      return (200, '{"candidates":[{"content":{"parts":[{"text":"تمام"}]}}]}');
+    };
+    final (ok, msg, id) = await testAiConnection('AQ.test-key', 'gemini_flash');
+    AiProbe.send = null;
+    expect(ok, isTrue, reason: 'the probe answered, so the model works');
+    expect(id, knownFlashModels.first);
+    expect(asked.length, 1, reason: 'one generateContent and nothing else');
+    expect(asked.first.contains('models?'), isFalse);
+    expect(msg.contains('قائمة الموديلات'), isFalse, reason: 'the list is not part of the test');
+  });
+
+  test('a 404 walks the table; only a socket failure says no network', () async {
+    final asked = <String>[];
+    AiProbe.send = (id, key, body) async {
+      asked.add(id);
+      if (id == 'gemini-9-nope') {
+        return (404, '{"error":{"message":"models/gemini-9-nope is not found for API version v1beta","code":404}}');
+      }
+      return (200, '{"candidates":[{"content":{"parts":[{"text":"تمام"}]}}]}');
+    };
+    final (ok, msg, id) = await testAiConnection('AQ.test-key', 'gemini_flash', model: 'gemini-9-nope');
+    expect(ok, isTrue);
+    expect(id, knownFlashModels.first);
+    expect(asked.first, 'gemini-9-nope');
+    expect(asked.length, 2);
+    AiProbe.send = (id, key, body) async => throw const SocketException('failed host lookup');
+    final (ok2, msg2, _) = await testAiConnection('AQ.test-key', 'gemini_flash');
+    AiProbe.send = null;
+    expect(ok2, isFalse);
+    expect(classifyFailure(msg2), AgentFail.network);
+    expect(msg2.contains('مفيش نت'), isTrue);
+  });
+
+  test('a refused key says the key is refused, never no network', () async {
+    AiProbe.send = (id, key, body) async =>
+        (403, '{"error":{"message":"API key not valid. Please pass a valid API key.","code":403}}');
+    final (ok, msg, _) = await testAiConnection('AQ.bad', 'gemini_flash');
+    AiProbe.send = null;
+    expect(ok, isFalse);
+    expect(classifyFailure(msg), AgentFail.auth);
+    expect(msg.contains('المفتاح مرفوض'), isTrue);
+  });
+
+  test('the chat starts from the built-in table when nothing is saved', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', '');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    await Db.update('settings', {'value': ''}, '`key`=?', ['ai_model_id']);
+    final asked = <String>[];
+    final chat = AgentChat(streamer: (key, id, onText) async {
+      asked.add(id);
+      return AgentRound(text: 'تمام');
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull);
+    expect(asked.first, knownFlashModels.first, reason: 'no list call, the table is the answer');
   });
 
   test('both models failing gives Google\'s words and no fake answer', () async {

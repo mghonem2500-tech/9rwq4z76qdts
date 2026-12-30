@@ -162,6 +162,38 @@ Future<List<Map<String, Object?>>> loadAliases() async {
 }
 
 // ================= Optional AI mode =================
+/// The model ids this build knows work, best first. The app never asks Google for the
+/// models list to start a call: it uses the id it already saved, and only walks this
+/// table when Google itself answers 404 for that id. The list call was the reason a
+/// phone with a working key and working WiFi was told «مفيش نت».
+const knownFlashModels = <String>[
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-flash-latest',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+];
+const knownGemmaModels = <String>[
+  'gemma-4-26b-a4b-it',
+  'gemma-3-27b-it',
+  'gemma-3-12b-it',
+];
+
+List<String> knownModels(String family) => family == 'gemma4' ? knownGemmaModels : knownFlashModels;
+
+String firstKnownModel(String family) => knownModels(family).first;
+
+/// Every id worth trying for one model, the saved one first.
+List<String> modelCandidates(String family, String saved) {
+  final out = <String>[];
+  final s = saved.trim();
+  if (s.isNotEmpty) out.add(s);
+  for (final id in knownModels(family)) {
+    if (!out.contains(id)) out.add(id);
+  }
+  return out;
+}
+
 class AiConfig {
   bool on = false;
   String family = 'gemma4'; // 'gemma4' | 'gemini_flash'
@@ -193,7 +225,8 @@ class AiConfig {
   String resolvedFor(String f) {
     final own = (sectionModels[f] ?? '').trim();
     if (own.isNotEmpty) return own;
-    return f == family ? resolved.trim() : '';
+    final legacy = f == family ? resolved.trim() : '';
+    return legacy.isNotEmpty ? legacy : firstKnownModel(f);
   }
 
   Map<String, Object?> statusFor(String f) => sectionStatus[f] ?? const {};
@@ -455,63 +488,88 @@ String? pickGemma(List<String> ids) {
   return null;
 }
 
-Future<String?> resolveModel(String key, String family) async {
-  final all = await listModels(key);
-  if (all.isEmpty) return null;
-  return family == 'gemma4' ? pickGemma(all) : pickFlash(all);
-}
+/// The id to start with for one model. No network: the built-in table is the answer, and a
+/// 404 from Google is what moves on to the next entry.
+Future<String?> resolveModel(String key, String family) async => firstKnownModel(family);
 
 /// One-tap connection check: resolves the model and sends a tiny prompt.
 /// Returns (ok, message) in Arabic for the settings screen.
-Future<(bool, String)> testAiConnection(String key, String family) async {
-  if (key.trim().isEmpty) return (false, 'حط مفتاح الـ API الأول');
-  final id = await resolveModel(key, family);
-  if (id == null) {
-    final all = await listModels(key);
-    if (all.isEmpty) {
-      return (false, 'مش قادر أجيب قائمة الموديلات: إما مفيش نت أو جوجل مش متاحة. جرّب تاني بعد شوية، ولو استمر افتح aistudio.google.com/apikey واتأكد من المفتاح.');
-    }
-    final flashy = [for (final n in all) if (n.contains('flash')) n].take(4).join('، ');
-    return (
-      false,
-      'المفتاح شغال بس مفيش موديل ${family == 'gemma4' ? 'Gemma' : 'Flash'} متاح عليه. اللي متاح: ${flashy.isEmpty ? all.take(4).join('، ') : flashy}'
-    );
+/// Set in tests so one round trip can be faked. Null in the app: a real request goes out.
+typedef AiSend = Future<(int, String)> Function(String id, String key, String body);
+
+class AiProbe {
+  static AiSend? send;
+}
+
+Future<(int, String)> _realGenerate(String id, String key, String body) async {
+  final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  try {
+    final r = await c.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
+    r.headers
+      ..set('x-goog-api-key', key.trim())
+      ..set('content-type', 'application/json');
+    r.add(utf8.encode(body));
+    final res = await r.close().timeout(const Duration(seconds: 25));
+    final text = await res.transform(utf8.decoder).join();
+    return (res.statusCode, text);
+  } finally {
+    c.close();
   }
-  // Same rule as the chat: a busy model gets one more try before the screen calls it down.
-  for (var attempt = 1; attempt <= 2; attempt++) {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    try {
-      final r = await c.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
-      r.headers..set('x-goog-api-key', key.trim())..set('content-type', 'application/json');
-      r.add(utf8.encode(jsonEncode({
-        'contents': [
-          {'role': 'user', 'parts': [{'text': 'قول كلمة تمام بس'}]}
+}
+
+/// The test he presses is a real, tiny generateContent on an id the app already knows.
+/// It never lists models: the list call is what told a phone with working WiFi that it
+/// had no network. A 404 from Google moves to the next id in the built-in table; a socket
+/// failure is the only thing reported as no network, and 401/403 as a rejected key.
+/// Returns (ok, message, modelId).
+Future<(bool, String, String)> testAiConnection(String key, String family, {String? model}) async {
+  if (key.trim().isEmpty) return (false, 'حط مفتاح الـ API الأول', '');
+  final body = jsonEncode({
+    'contents': [
+      {
+        'role': 'user',
+        'parts': [
+          {'text': 'قول كلمة تمام بس'}
         ]
-      })));
-      final res = await r.close().timeout(const Duration(seconds: 25));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode >= 300) {
-        final why = googleError(body, res.statusCode);
-        if (attempt == 1 && classifyFailure(why) == AgentFail.busy) {
-          c.close();
+      }
+    ]
+  });
+  final gone = <String>[];
+  for (final id in modelCandidates(family, model ?? '')) {
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      int code;
+      String text;
+      try {
+        final send = AiProbe.send ?? _realGenerate;
+        final r = await send(id, key, body);
+        code = r.$1;
+        text = r.$2;
+      } on SocketException catch (e) {
+        return (false, 'مفيش نت أو جوجل مش متاحة دلوقتي.\n$e', '');
+      } catch (e) {
+        if (attempt == 1) {
+          await Future<void>.delayed(const Duration(milliseconds: 800));
+          continue;
+        }
+        return (false, 'مش قادر أوصل: $e', '');
+      }
+      if (code >= 300) {
+        final why = googleError(text, code);
+        final kind = classifyFailure(why);
+        if (kind == AgentFail.notFound) {
+          gone.add(id); // this id is gone on this key: try the next one we know
+          break;
+        }
+        if (attempt == 1 && kind == AgentFail.busy) {
           await Future<void>.delayed(const Duration(milliseconds: 1200));
           continue;
         }
-        return (false, '${failureMessage(why)}\nجوجل: $why');
+        return (false, '${failureMessage(why)}\nجوجل: $why', '');
       }
-      return (true, 'تمام! اتوصلنا بـ $id');
-    } catch (e) {
-      if (attempt == 1) {
-        c.close();
-        await Future<void>.delayed(const Duration(milliseconds: 800));
-        continue;
-      }
-      return (false, 'مش قادر أوصل: $e');
-    } finally {
-      c.close();
+      return (true, 'تمام! اتوصلنا بـ $id', id);
     }
   }
-  return (false, 'مش قادر أوصل بجوجل.');
+  return (false, 'جوجل مش لاقي أي موديل من اللي التطبيق يعرفه على المفتاح ده (${gone.join('، ')}).', '');
 }
 
 // ---------------- learned memory: AI teaches, the app remembers ----------------
@@ -642,13 +700,8 @@ bool inScope(String raw, List<String> items, List<String> tables) => !looksOutOf
 Future<Map<String, dynamic>?> aiInterpret(String text, List<String> items, List<String> tables) async {
   final cfg = await AiConfig.load();
   if (!cfg.ready) return null;
-  var id = cfg.resolvedFor(cfg.family);
-  if (id.isEmpty) {
-    id = await resolveModel(cfg.keyFor(cfg.family), cfg.family) ?? '';
-    if (id.isEmpty) return null;
-    cfg.resolved = id;
-    await cfg.save();
-  }
+  final id = cfg.resolvedFor(cfg.family);
+  if (id.isEmpty) return null;
   final sys = 'أنت مساعد كاشير كافيه مصري جوه تطبيق الكاشير بس. ممنوع تجاوب على أي حاجة برة التطبيق '
       '(الطقس، الأخبار، الكورة، دردشة عامة، أسئلة عامة، كود، ترجمة). لو الطلب برة التطبيق ارجع {"intent":"out_of_scope"}. '
       'حوّل كلام المستخدم إلى JSON فقط بدون أي شرح، بالشكل: '
@@ -1037,9 +1090,8 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       secTesting[fam] = true;
       secMsg[fam] = '';
     });
-    final (ok, msg) = await testAiConnection(effective, fam);
-    String? id;
-    if (ok) id = await resolveModel(effective, fam);
+    final (ok, msg, testedId) = await testAiConnection(effective, fam, model: fresh.resolvedFor(fam));
+    final String? id = ok ? testedId : null;
     final at = stamp(DateTime.now());
     await cfg.saveSection(fam,
         model: id,

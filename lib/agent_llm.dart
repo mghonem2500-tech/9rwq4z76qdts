@@ -4,7 +4,8 @@ import 'dart:io';
 
 import 'agent_memory.dart';
 import 'agent_tools.dart';
-import 'assistant_ai.dart' show AgentFail, AiConfig, cafeWords, classifyFailure, failureMessage, googleError, resolveModel;
+import 'assistant_ai.dart'
+    show AgentFail, AiConfig, cafeWords, classifyFailure, failureMessage, googleError, firstKnownModel, modelCandidates;
 import 'core.dart';
 import 'home.dart' show Prefs;
 import 'main.dart' show can;
@@ -290,7 +291,6 @@ class AgentChat {
   final List<AgentStep> steps = [];
   AgentProposal? pending;
   List<Map<String, dynamic>> _pendingModel = const [];
-  final Map<String, String> _modelIds = {};
 
   /// The model that is actually answering this conversation.
   String activeFamily = '';
@@ -428,7 +428,6 @@ class AgentChat {
     steps.clear();
     pending = null;
     _pendingModel = const [];
-    _modelIds.clear();
     activeFamily = '';
   }
 
@@ -444,26 +443,38 @@ class AgentChat {
     for (final fam in order) {
       if (cfg.keyFor(fam).trim().isEmpty) continue;
       if (resting(cfg, fam)) continue;
-      final id = await _modelFor(cfg, fam);
-      if (id == null) {
-        firstError ??= 'مفيش موديل متاح على مفتاح ${labelOf(fam)}.';
-        continue;
-      }
+      // The saved id first, then the ids this build knows. No list call: a 404 from Google
+      // is what moves to the next id, inside the same model.
+      final saved = cfg.resolvedFor(fam);
       var spoke = false;
-      LlmTurn? turn = await _loop(cfg, fam, id, (soFar) {
-        if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
-        spoke = true;
-        onText?.call(soFar);
-      });
-      // A busy model (503 / high demand) is worth one more try before giving up on it.
-      if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
-        await Future<void>.delayed(const Duration(milliseconds: 900));
+      LlmTurn? turn;
+      var usedId = '';
+      for (final id in modelCandidates(fam, saved)) {
+        usedId = id;
         turn = await _loop(cfg, fam, id, (soFar) {
+          if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
           spoke = true;
           onText?.call(soFar);
         });
+        // A busy model (503 / high demand) is worth one more try before giving up on it.
+        if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
+          await Future<void>.delayed(const Duration(milliseconds: 900));
+          turn = await _loop(cfg, fam, id, (soFar) {
+            if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
+            spoke = true;
+            onText?.call(soFar);
+          });
+        }
+        if (turn != null) break;
+        if (spoke) break; // half the sentence is on screen: no second id, no second model
+        if (classifyFailure(lastError ?? '') != AgentFail.notFound) break;
       }
       if (turn != null) {
+        if (usedId.isNotEmpty && usedId != saved.trim()) {
+          try {
+            await cfg.saveSection(fam, model: usedId);
+          } catch (_) {}
+        }
         activeFamily = fam;
         lastModel = labelOf(fam);
         lastTotalMs = DateTime.now().difference(started).inMilliseconds;
@@ -538,21 +549,6 @@ class AgentChat {
     return isToolResult ? contents.sublist(contents.length - keep + 1) : tail;
   }
 
-  Future<String?> _modelFor(AiConfig cfg, String family) async {
-    final cached = _modelIds[family];
-    if (cached != null && cached.isNotEmpty) return cached;
-    var id = cfg.resolvedFor(family);
-    if (id.isEmpty) {
-      id = await resolveModel(cfg.keyFor(family), family) ?? '';
-      if (id.isEmpty) return null;
-      try {
-        await cfg.saveSection(family, model: id);
-      } catch (_) {}
-    }
-    _modelIds[family] = id;
-    return id;
-  }
-
   Future<LlmTurn?> _loop(AiConfig cfg, String family, String id, void Function(String)? onText) async {
     var round = 0;
     var said = '';
@@ -560,10 +556,7 @@ class AgentChat {
     while (round < maxRounds) {
       round++;
       final r = await _send(key, id, onText);
-      if (!r.ok) {
-        if (_isModelGone(lastError)) _modelIds.remove(family);
-        return null;
-      }
+      if (!r.ok) return null;
       if (r.text.isNotEmpty) said = r.text;
       if (r.calls.isEmpty || !toolsEnabled) return LlmTurn(said.trim(), List.of(steps));
       // A tool that changes data waits for the user, always.
