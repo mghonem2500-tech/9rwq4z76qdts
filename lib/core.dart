@@ -504,7 +504,6 @@ class _LuxToastState extends State<_LuxToast> {
                 ),
               ),
             ),
-          ),
       );
 }
 
@@ -512,10 +511,10 @@ class _LuxToastState extends State<_LuxToast> {
 
 /// A dialog with no animation at all: it is on screen in the same frame it is asked for.
 /// Flutter's own showDialog fades and scales in, and on a weak phone that is a visible wait.
-Future<T?> showDlg<T>(BuildContext c,
-        {required WidgetBuilder builder, bool barrierDismissible = true, Color barrierColor = Colors.black54}) =>
+Future<T?> showDlg<T>({required BuildContext context,
+        required WidgetBuilder builder, bool barrierDismissible = true, Color barrierColor = Colors.black54}) =>
     showGeneralDialog<T>(
-      context: c,
+      context: context,
       barrierDismissible: barrierDismissible,
       barrierLabel: 'dialog',
       barrierColor: barrierColor,
