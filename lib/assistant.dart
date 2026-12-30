@@ -1174,6 +1174,11 @@ class _AssistantSheetState extends State<AssistantSheet> {
             chat.capped = false;
             return say('القهوجي مشغول شوية من كتر الطلبات، جرّب تاني بعد دقيقة.', keys: ['not_understood']);
           }
+          if (chat.lastError != null) {
+            final why = chat.lastError!;
+            chat.lastError = null;
+            return say('جوجل مردتش على الطلب: $why', keys: ['not_understood']);
+          }
           // 4) ask the AI, and remember the answer so the next time is local
           final ai = await aiCommand(t);
           if (ai != null) {

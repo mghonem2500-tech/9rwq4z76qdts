@@ -227,54 +227,118 @@ class AiConfig {
 
   // In offline mode القهوجي keeps working on its local rules only: no network calls.
   bool get ready => on && key.trim().isNotEmpty && !Prefs.offline.value;
-  String get familyLabel => family == 'gemma4' ? 'Gemma 4' : 'Gemini 3.5 Flash';
+  String get familyLabel => family == 'gemma4' ? 'Gemma 4' : 'Gemini Flash';
 }
 
-/// Every model id the key can use.
+/// Google's own words for a failed call, so the screen can show the real reason
+/// instead of a guess. Falls back to the raw body when it is not the usual error shape.
+String googleError(String body, int code) {
+  try {
+    final j = jsonDecode(body);
+    if (j is Map) {
+      final e = j['error'];
+      if (e is Map && e['message'] is String && '${e['message']}'.trim().isNotEmpty) {
+        return '${e['message']} (HTTP $code)';
+      }
+      if (j['message'] is String && '${j['message']}'.trim().isNotEmpty) return '${j['message']} (HTTP $code)';
+    }
+  } catch (_) {}
+  final t = body.trim().replaceAll(RegExp(r'\s+'), ' ');
+  return '${t.length > 240 ? t.substring(0, 240) : t} (HTTP $code)';
+}
+
+/// Every model id the key can use that actually takes generateContent.
+/// Google pages this list (50 by default), so a single request can hide the model we
+/// want: the Flash ids sat past the first page and the app said "no model for this key".
 Future<List<String>> listModels(String key) async {
   final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  final out = <String>[];
   try {
-    final r = await c.getUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models'));
-    r.headers.set('x-goog-api-key', key.trim());
-    final res = await r.close().timeout(const Duration(seconds: 20));
-    final body = await res.transform(utf8.decoder).join();
-    if (res.statusCode >= 300) return [];
-    final data = jsonDecode(body);
-    return [
-      for (final m in (data['models'] as List? ?? []))
-        if (m is Map && m['name'] != null) '${m['name']}'.replaceFirst('models/', '')
-    ];
+    String? page;
+    for (var i = 0; i < 5; i++) {
+      final uri = Uri.https('generativelanguage.googleapis.com', '/v1beta/models', {
+        'pageSize': '1000',
+        if (page != null) 'pageToken': page,
+      });
+      final r = await c.getUrl(uri);
+      r.headers.set('x-goog-api-key', key.trim());
+      final res = await r.close().timeout(const Duration(seconds: 20));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode >= 300) break;
+      final data = jsonDecode(body);
+      final models = data['models'];
+      if (models is List) {
+        for (final m in models) {
+          if (m is! Map || m['name'] == null) continue;
+          final methods = m['supportedGenerationMethods'];
+          final canGenerate = methods is List ? methods.contains('generateContent') : true;
+          if (!canGenerate) continue;
+          final id = '${m['name']}'.replaceFirst('models/', '');
+          if (!out.contains(id)) out.add(id);
+        }
+      }
+      final next = data['nextPageToken'];
+      page = next is String && next.isNotEmpty ? next : null;
+      if (page == null) break;
+    }
   } catch (_) {
-    return [];
   } finally {
     c.close();
   }
+  return out;
 }
 
-/// Picks the model id for the chosen family (Gemma 4 or Gemini 3.5 Flash).
+/// The best Gemini Flash id from what the key actually offers.
+/// Google renames these as versions roll (3.5 -> 3.6 -> 3.8) and keeps the old names
+/// around as lite/preview variants, so never pin a version: rank and take the best.
+String? pickFlash(List<String> ids) {
+  bool blocked(String n) => ['image', 'tts', 'live', 'audio', 'embedding', 'vision', 'native', 'exp'].any(n.contains);
+  int rank(String n) {
+    if (n == 'gemini-flash-latest') return 100000; // Google's own pointer to the newest
+    final m = RegExp(r'^gemini-(\d+)(?:\.(\d+))?-flash$').firstMatch(n);
+    if (m != null) {
+      final major = int.tryParse(m.group(1)!) ?? 0;
+      final minor = int.tryParse(m.group(2) ?? '0') ?? 0;
+      return major * 100 + minor;
+    }
+    return 1;
+  }
+
+  List<String> pool(bool strict) => [
+        for (final n in ids)
+          if (n.startsWith('gemini') &&
+              n.contains('flash') &&
+              !blocked(n) &&
+              (!strict || (!n.contains('lite') && !n.contains('preview'))))
+            n
+      ];
+  var usable = pool(true);
+  if (usable.isEmpty) usable = pool(false);
+  if (usable.isEmpty) {
+    for (final n in ids) {
+      if (n.startsWith('gemini') && n.contains('flash')) usable.add(n);
+    }
+  }
+  if (usable.isEmpty) return null;
+  usable.sort((a, b) => rank(b).compareTo(rank(a)));
+  return usable.first;
+}
+
+/// Gemma first (his usual choice), then anything Gemma.
+String? pickGemma(List<String> ids) {
+  for (final n in ids) {
+    if (n.contains('gemma-4') || n.contains('gemma4') || n.contains('gemma_4')) return n;
+  }
+  for (final n in ids) {
+    if (n.contains('gemma')) return n;
+  }
+  return null;
+}
+
 Future<String?> resolveModel(String key, String family) async {
   final all = await listModels(key);
   if (all.isEmpty) return null;
-  bool gemma(String n) => n.contains('gemma-4') || n.contains('gemma4') || n.contains('gemma_4');
-  bool flash(String n) =>
-      (n.contains('gemini') && n.contains('3.5') && n.contains('flash')) ||
-      n.contains('gemini-3.5-flash') ||
-      n.contains('gemini-3-5-flash');
-  final want = family == 'gemma4' ? gemma : flash;
-  for (final n in all) {
-    if (want(n)) return n;
-  }
-  // graceful fallback inside the same family
-  if (family == 'gemma4') {
-    for (final n in all) {
-      if (n.contains('gemma')) return n;
-    }
-  } else {
-    for (final n in all) {
-      if (n.contains('gemini') && n.contains('flash')) return n;
-    }
-  }
-  return null;
+  return family == 'gemma4' ? pickGemma(all) : pickFlash(all);
 }
 
 /// One-tap connection check: resolves the model and sends a tiny prompt.
@@ -283,7 +347,15 @@ Future<(bool, String)> testAiConnection(String key, String family) async {
   if (key.trim().isEmpty) return (false, 'حط مفتاح الـ API الأول');
   final id = await resolveModel(key, family);
   if (id == null) {
-    return (false, 'المفتاح مش مقبول أو مفيش موديل متاح ليه. اتأكد إنك عملت المفتاح من aistudio.google.com/apikey');
+    final all = await listModels(key);
+    if (all.isEmpty) {
+      return (false, 'المفتاح مرفوض من جوجل أو مفيش نت. اتأكد إن المفتاح من aistudio.google.com/apikey.');
+    }
+    final flashy = [for (final n in all) if (n.contains('flash')) n].take(4).join('، ');
+    return (
+      false,
+      'المفتاح شغال بس مفيش موديل ${family == 'gemma4' ? 'Gemma' : 'Flash'} متاح عليه. اللي متاح: ${flashy.isEmpty ? all.take(4).join('، ') : flashy}'
+    );
   }
   final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
@@ -297,8 +369,7 @@ Future<(bool, String)> testAiConnection(String key, String family) async {
     final res = await r.close().timeout(const Duration(seconds: 25));
     final body = await res.transform(utf8.decoder).join();
     if (res.statusCode >= 300) {
-      final short = body.length > 160 ? body.substring(0, 160) : body;
-      return (false, 'المفتاح اترفض (${res.statusCode}). $short');
+      return (false, 'جوجل رفضت الطلب على $id: ${googleError(body, res.statusCode)}');
     }
     return (true, 'تمام! اتوصلنا بـ $id');
   } catch (e) {
@@ -652,7 +723,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
               icon: Icon(Icons.bolt, size: 16)),
           ButtonSegment(
               value: 'gemini_flash',
-              label: FittedBox(fit: BoxFit.scaleDown, child: Text('Flash 3.5', maxLines: 1)),
+              label: FittedBox(fit: BoxFit.scaleDown, child: Text('Gemini Flash', maxLines: 1)),
               icon: Icon(Icons.auto_awesome, size: 16)),
         ],
         selected: {cfg.family},
@@ -666,7 +737,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
         },
       ),
       const SizedBox(height: 6),
-      Text('Gemma 4: ليمت يومي كبير جداً ومناسب للكافيه. Gemini 3.5 Flash: فهم عربي أحسن شوية وليمت أقل.',
+      Text('Gemma 4: ليمت يومي كبير جداً ومناسب للكافيه. Gemini Flash: فهم عربي أحسن شوية وليمت أقل. التطبيق بيختار أحدث نسخة Flash متاحة على مفتاحك.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
       const SizedBox(height: 4),
       Row(crossAxisAlignment: CrossAxisAlignment.start, children: [

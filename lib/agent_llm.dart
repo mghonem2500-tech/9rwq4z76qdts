@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'agent_tools.dart';
-import 'assistant_ai.dart' show AiConfig, resolveModel;
+import 'assistant_ai.dart' show AiConfig, googleError, resolveModel;
 import 'core.dart';
 import 'home.dart' show Prefs;
 import 'main.dart' show can;
@@ -134,6 +134,9 @@ class AgentChat {
   /// Set when the per-minute cap stopped a call, so the screen can say why.
   bool capped = false;
 
+  /// Google's own words when a call failed, so the chat can show the real reason.
+  String? lastError;
+
   /// At most 20 model calls a minute: a stuck loop or a child tapping send cannot burn
   /// the key's free tier. Past that the app answers with its own local rules.
   static final List<DateTime> _calls = [];
@@ -162,7 +165,10 @@ class AgentChat {
     }
     capped = false;
     final id = await _model(cfg);
-    if (id == null) return null;
+    if (id == null) {
+      lastError = 'مفيش موديل متاح على المفتاح ده. جرّب Gemma 4 من إعدادات القهوجي.';
+      return null;
+    }
     contents.add({
       'role': 'user',
       'parts': [
@@ -330,6 +336,18 @@ class AgentChat {
       final res = await req.close().timeout(const Duration(seconds: 45));
       if (res.statusCode >= 300) {
         final body = await res.transform(utf8.decoder).join().catchError((_) => '');
+        // The reason Google gave, kept verbatim for the screen.
+        lastError = googleError(body, res.statusCode);
+        // A model id saved by an older build may no longer exist on this key: forget it
+        // so the next turn resolves a fresh one instead of failing forever.
+        if (res.statusCode == 404 || body.contains('not found') || body.contains('not supported')) {
+          modelId = null;
+          try {
+            final fresh = await AiConfig.load();
+            fresh.resolved = '';
+            await fresh.save();
+          } catch (_) {}
+        }
         // Gemma and some keys have no function calling: the caller falls back to the
         // app's own rules, so nothing breaks, it just answers the old way.
         debugNoTools = res.statusCode == 400 && (body.contains('tool') || body.contains('function'));

@@ -2,6 +2,7 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'package:cafe_cashier/agent_llm.dart';
 import 'package:cafe_cashier/agent_tools.dart';
+import 'package:cafe_cashier/assistant_ai.dart' show googleError, pickFlash, pickGemma;
 import 'package:cafe_cashier/core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -121,5 +122,40 @@ void main() {
     expect(p.contains('محمد'), true);
     expect(p.contains('ممنوع تخترع'), true);
     expect(p.contains('view_pos'), true);
+  });
+
+  test('the Flash model is picked from what Google serves today', () {
+    // the list Google returns for a normal key (a real subset, as of the ids the docs list)
+    const ids = [
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-image',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash-preview-tts',
+      'gemini-3.1-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-3.8-flash-tts',
+      'gemini-flash-latest',
+      'gemini-3.8-pro',
+    ];
+    expect(pickFlash(ids), 'gemini-flash-latest');
+    // without the alias the newest numbered flash wins, never a lite/tts/image one
+    final noAlias = [for (final i in ids) if (i != 'gemini-flash-latest') i];
+    expect(pickFlash(noAlias), 'gemini-3.8-flash');
+    // a key with only a lite flash still gets a working model rather than an error
+    expect(pickFlash(const ['gemini-3.5-flash-lite']), 'gemini-3.5-flash-lite');
+    // a key with no flash at all is reported, not faked
+    expect(pickFlash(const ['gemini-3.8-pro', 'gemma-4-26b-a4b-it']), null);
+    expect(pickGemma(const ['gemini-3.8-flash', 'gemma-4-26b-a4b-it']), 'gemma-4-26b-a4b-it');
+  });
+
+  test('a Google error is shown in Google\'s own words', () {
+    const body = '{"error":{"code":404,"message":"models/gemini-3.5-flash is not found for API version v1beta, or is not supported for generateContent.","status":"NOT_FOUND"}}';
+    final msg = googleError(body, 404);
+    expect(msg.contains('is not found for API version v1beta'), isTrue);
+    expect(msg.contains('HTTP 404'), isTrue);
+    // a non-JSON body still gives something readable instead of an empty string
+    expect(googleError('gateway timeout', 504).contains('gateway timeout'), isTrue);
   });
 }
