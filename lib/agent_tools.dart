@@ -7,7 +7,8 @@ import 'core.dart';
 import 'home.dart' show Prefs, lowStock, addOrderLine;
 import 'main.dart' show can, permLabels, permsOf, Sync;
 import 'pages.dart' show ShiftsPage, adminExpenseForPayment;
-import 'tables.dart' show clearCustomerIfEmpty, closeTable;
+import 'pages3.dart' show putSetting;
+import 'tables.dart' show clearCustomerIfEmpty, closeTable, rentalLabel;
 import 'updater.dart' show Updater;
 
 /// One thing القهوجي can do. Every tool runs the same code the screen runs, checks the
@@ -1025,6 +1026,132 @@ class AgentTools {
         if (u == null) return AgentResult(true, 'التطبيق على آخر إصدار.');
         return AgentResult(true, 'فيه تحديث ${u.tag}. التنزيل والتسطيب من إشعار التحديث أو زرار «تحديث الآن».',
             {'tag': u.tag, 'build': u.build});
+      },
+    ),
+    AgentTool(
+      name: 'start_rental',
+      label: 'تشغيل إيجار',
+      permissions: const ['view_pos'],
+      needsConfirm: true,
+      description: 'يبدأ إيجار على طاولة. type: نصف ساعة أو ساعة أو مباريات أو غير محدود.',
+      params: const {'table': 'table', 'type': 'text'},
+      run: (a) async {
+        final shift = await _needShift();
+        if (shift != null) return AgentResult.fail(shift);
+        final t = await _table(a['table']);
+        if (t == null) return AgentResult.fail('مفيش طاولة بالرقم أو الاسم ده.');
+        final open = await Db.one("SELECT id FROM rental_tables WHERE table_id=? AND status='active'", ['${t['id']}']);
+        if (open != null) return AgentResult.fail('${t['name']} عليها إيجار شغال بالفعل.');
+        final want = norm('${a['type'] ?? ''}');
+        var rt = '30min';
+        var price = 15.0;
+        var dur = 1800;
+        if (want.contains('ساعه') || want.contains('60')) {
+          rt = '60min';
+          price = 30;
+          dur = 3600;
+        } else if (want.contains('محدود')) {
+          rt = 'unlimited';
+          price = 0;
+          dur = 0;
+        } else if (want.contains('ماتش') || want.contains('مبار') || want.contains('match')) {
+          rt = 'matches';
+          price = 10;
+          dur = 900;
+        }
+        final now = DateTime.now();
+        await Db.insert('rental_tables', {
+          'id': newId('rent_'),
+          'table_id': t['id'],
+          'rental_type': rt,
+          'start_time': ts(now),
+          'status': 'active',
+          'price': price,
+          'shift_id': Session.shiftId,
+          'end_time': '$dur',
+          'month': '${now.month}',
+          'year': '${now.year}',
+        });
+        return AgentResult(true, 'شغلت إيجار ${rentalLabel(rt)} على ${t['name']} بـ ${money(price)}.',
+            {'table': '${t['name']}', 'type': rt, 'price': price});
+      },
+    ),
+    AgentTool(
+      name: 'adjust_stock',
+      label: 'تعديل مخزون',
+      permissions: const ['view_inventory'],
+      needsConfirm: true,
+      description: 'يزود أو ينقص رصيد خامة بمقدار. delta سالب يعني نقص.',
+      params: const {'item': 'text', 'delta': 'number'},
+      run: (a) async {
+        final m = await _raw(a['item']);
+        if (m == null) return AgentResult.fail('مفيش خامة بالاسم ده في المخزون.');
+        final d = num0(a['delta']);
+        if (d == 0) return AgentResult.fail('محتاج كمية زيادة أو نقص.');
+        final o = num0(m['stock']);
+        final n = o + d;
+        if (n < 0) return AgentResult.fail('الرصيد مينفعش يبقى بالسالب. المتاح ${num0(o)} ${m['unit'] ?? ''}.');
+        final mx = await Db.one('SELECT COALESCE(MAX(id),0) n FROM inventory_logs');
+        await Db.insert('inventory_logs', {
+          'id': int0(mx?['n']) + 1,
+          'item_name': '${m['name']}',
+          'old_stock': o,
+          'new_stock': n,
+          'difference': d,
+          'action': 'adjust',
+          'user_id': Session.name,
+          'created_at': ts(DateTime.now()),
+        });
+        await Db.update('inventory', {'stock': n}, 'id=?', ['${m['id']}'], rowId: '${m['id']}');
+        return AgentResult(true, '${m['name']}: من ${num0(o)} لـ ${num0(n)} ${m['unit'] ?? ''}.', {'from': o, 'to': n});
+      },
+    ),
+    AgentTool(
+      name: 'supplier_statement',
+      label: 'كشف مورد',
+      permissions: const ['view_suppliers'],
+      description: 'آخر فواتير مورد والمتبقي عليه.',
+      params: const {'supplier': 'text'},
+      run: (a) async {
+        final sp = await _supplier(a['supplier']);
+        if (sp == null) return AgentResult.fail('مفيش مورد بالاسم ده.');
+        final r = await Db.q(
+            'SELECT invoice_date, total_amount, paid_amount FROM supplier_invoices WHERE supplier_id=? ORDER BY invoice_date DESC LIMIT 10',
+            ['${sp['id']}']);
+        if (r.isEmpty) return AgentResult(true, 'مفيش فواتير للمورد ${sp['name']}.');
+        return AgentResult(
+            true,
+            '${sp['name']}: ${r.map((e) => '${e['invoice_date']} ${money(num0(e['total_amount']))} (مدفوع ${money(num0(e['paid_amount']))})').join('، ')}.',
+            {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'shift_summary',
+      label: 'ملخص الوردية',
+      permissions: const ['view_shift_reports', 'view_pos'],
+      description: 'الوردية المفتوحة: بداية الدرج، المبيعات، المتوقع دلوقتي.',
+      run: (_) async {
+        if (Session.shift == null) {
+          await Session.loadShift();
+          if (Session.shift == null) return AgentResult.fail('مفيش وردية مفتوحة.');
+        }
+        final st = await Biz.stats(bizDate());
+        return AgentResult(
+            true,
+            'الوردية: بداية ${money(num0(Session.shift?['start_cash']))}، مبيعات ${money(st['total_sales']!)}، المتوقع في الدرج ${money(st['expected']!)} في ${st['count']!.round()} عملية.',
+            {'sales': st['total_sales'], 'expected': st['expected']});
+      },
+    ),
+    AgentTool(
+      name: 'purchase_orders_open',
+      label: 'أوامر شراء مفتوحة',
+      permissions: const ['view_suppliers'],
+      description: 'أوامر الشراء اللي لسه ما اتحولتش لفاتورة.',
+      run: (_) async {
+        final r = await Db.q(
+            "SELECT (SELECT name FROM suppliers s WHERE s.id=o.supplier_id) n, o.order_date, o.status FROM purchase_orders o WHERE COALESCE(o.status,'draft')<>'converted' ORDER BY o.created_at DESC LIMIT 10");
+        if (r.isEmpty) return AgentResult(true, 'مفيش أوامر شراء مفتوحة.');
+        return AgentResult(true, 'أوامر مفتوحة: ${r.map((e) => '${e['n'] ?? ''} ${e['order_date']}').join('، ')}.', {'count': r.length});
       },
     ),
   ];
