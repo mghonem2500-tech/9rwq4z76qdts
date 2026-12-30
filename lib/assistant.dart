@@ -647,7 +647,10 @@ class _Msg {
 }
 
 class AssistantSheet extends StatefulWidget {
-  const AssistantSheet({super.key});
+  /// Only the screenshot harness fills this: a few messages to render a real
+  /// conversation. The app always opens the sheet with null.
+  final List<Map<String, Object?>>? demo;
+  const AssistantSheet({super.key, this.demo});
   @override
   State<AssistantSheet> createState() => _AssistantSheetState();
 }
@@ -680,6 +683,19 @@ class _AssistantSheetState extends State<AssistantSheet> {
       if (mounted) setState(() => aiReady = c.ready);
     }).catchError((_) {});
     say('أيوه يا معلمي اؤمرني عاوز إيه', keys: ['greet']);
+    final d = widget.demo;
+    if (d != null) {
+      for (final m in d) {
+        msgs.add(_Msg(
+          '${m['text']}',
+          m['mine'] == true,
+          m['actions'] == true
+              ? [('تأكيد', () {}), ('تعديل', () {}), ('إلغاء', () {})]
+              : const [],
+        ));
+      }
+      setState(() {});
+    }
     openingAlert();
   }
 

@@ -24,6 +24,22 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
 
+  Future<void> loadIcons() async {
+    final root = Platform.environment['FLUTTER_ROOT'] ?? '';
+    final candidates = [
+      if (root.isNotEmpty) '$root/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+      '/opt/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+    ];
+    for (final p in candidates) {
+      final f = File(p);
+      if (!f.existsSync()) continue;
+      final loader = FontLoader('MaterialIcons')
+        ..addFont(Future.value(ByteData.sublistView(Uint8List.fromList(f.readAsBytesSync()))));
+      await loader.load();
+      return;
+    }
+  }
+
   Future<void> loadArabicFont() async {
     const candidates = [
       '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
@@ -42,6 +58,7 @@ void main() {
 
   setUpAll(() async {
     await loadArabicFont();
+    await loadIcons();
     open.overrideFor(OperatingSystem.linux, () => DynamicLibrary.open('libsqlite3.so.0'));
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
@@ -101,7 +118,12 @@ void main() {
     t.view.devicePixelRatio = 3.0;
     addTearDown(t.view.resetPhysicalSize);
     addTearDown(t.view.resetDevicePixelRatio);
-    await t.pumpWidget(frame(const AssistantSheet()));
+    await t.pumpWidget(frame(AssistantSheet(demo: [
+      {'text': 'افتح تربيزة ٣ وخلي اسمها الكابتن وضيف عليها ٢ قهوة', 'mine': true},
+      {'text': 'هفتح ترابيزة ٣ باسم الكابتن وأحط ٢ قهوة بإجمالي 50 ج. أأكد؟', 'actions': true},
+      {'text': 'تمام يا معلمي، ترابيزة ٣ بقت باسم الكابتن، الحساب 50 ج.', 'mine': false},
+      {'text': 'شفت ٢ أداة', 'mine': false},
+    ])));
     await t.pump(const Duration(milliseconds: 500));
     await t.pump(const Duration(milliseconds: 500));
     await expectLater(find.byType(MaterialApp), matchesGoldenFile('goldens/chat_sheet.png'));
