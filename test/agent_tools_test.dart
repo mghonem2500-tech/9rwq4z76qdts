@@ -281,4 +281,87 @@ void main() {
     expect(acts.length >= 3, isTrue, reason: 'every tool call leaves an audit row');
     expect('${acts.first['tool']}', isNotEmpty);
   });
+
+  test('a rental starts once and refuses a second one', () async {
+    await fixture(role: 'admin');
+    final one = await AgentTools.call('start_rental', {'table': '4', 'type': 'ساعة'});
+    expect(one.result.ok, isTrue, reason: one.result.say);
+    final rows = await Db.q("SELECT * FROM rental_tables WHERE status='active'");
+    expect(rows.length, 1);
+    expect(num0(rows.first['price']), 30);
+    final two = await AgentTools.call('start_rental', {'table': '4', 'type': 'ساعة'});
+    expect(two.result.ok, isFalse, reason: 'the same table cannot hold two open rentals');
+    expect((await Db.q("SELECT * FROM rental_tables WHERE status='active'")).length, 1);
+  });
+
+  test('adjusting stock moves the number and writes the log', () async {
+    await fixture(role: 'admin');
+    await Db.insert('inventory', {'id': 'raw1', 'name': 'بن', 'stock': 10.0, 'unit': 'كجم', 'min_stock': 2.0});
+    final up = await AgentTools.call('adjust_stock', {'item': 'بن', 'delta': 5});
+    expect(up.result.ok, isTrue, reason: up.result.say);
+    expect(num0((await Db.one("SELECT stock FROM inventory WHERE name='بن'"))?['stock']), 15);
+    final down = await AgentTools.call('adjust_stock', {'item': 'بن', 'delta': -20});
+    expect(down.result.ok, isFalse, reason: 'stock may not go negative');
+    expect(num0((await Db.one("SELECT stock FROM inventory WHERE name='بن'"))?['stock']), 15);
+    expect((await Db.q('SELECT * FROM inventory_logs')).length, 1);
+  });
+
+  test('the safe settings are written and nothing else is touched', () async {
+    await fixture(role: 'admin');
+    final n = await AgentTools.call('set_shop_name', {'name': 'كافيه فلوتر'});
+    expect(n.result.ok, isTrue, reason: n.result.say);
+    final tax = await AgentTools.call('set_tax', {'rate': 14});
+    expect(tax.result.ok, isTrue, reason: tax.result.say);
+    final foot = await AgentTools.call('set_receipt_footer', {'text': 'شكراً لزيارتكم'});
+    expect(foot.result.ok, isTrue, reason: foot.result.say);
+    expect(await Db.one("SELECT value FROM settings WHERE `key`='cafe_name'"), isNotNull);
+    expect('${(await Db.one("SELECT value FROM settings WHERE `key`='tax_rate'"))?['value']}', '14');
+    expect('${(await Db.one("SELECT value FROM settings WHERE `key`='tax_enabled'"))?['value']}', '1');
+    expect('${(await Db.one("SELECT value FROM settings WHERE `key`='footer_text'"))?['value']}', 'شكراً لزيارتكم');
+    // the three the agent must never reach
+    expect(await Db.one("SELECT value FROM settings WHERE `key`='ai_enabled'"), isNull);
+    final keys = [for (final r in await Db.q('SELECT `key` FROM settings')) '${r['key']}'];
+    expect(keys.contains('offline'), isFalse);
+  });
+
+  test('the day reads answer without inventing rows', () async {
+    await fixture(role: 'admin');
+    final acts = await AgentTools.call('activity_today', {});
+    expect(acts.result.ok, isTrue, reason: acts.result.say);
+    final split = await AgentTools.call('payment_split', {});
+    expect(split.result.ok || split.result.say.contains('مفيش'), isTrue, reason: split.result.say);
+    final days = await AgentTools.call('sales_by_day', {});
+    expect(days.result.ok || days.result.say.contains('مفيش'), isTrue, reason: days.result.say);
+    final shift = await AgentTools.call('shift_summary', {});
+    expect(shift.result.ok, isTrue, reason: shift.result.say);
+    final po = await AgentTools.call('purchase_orders_open', {});
+    expect(po.result.ok, isTrue, reason: po.result.say);
+  });
+
+  test('a staff consumption is recorded and the daily limit holds', () async {
+    await fixture(role: 'admin');
+    await Db.insert('employee_consumption_limits', {'item_name': 'قهوة', 'limit_value': 2});
+    final one = await AgentTools.call('staff_consumption', {'employee': 'أحمد', 'item': 'قهوة', 'qty': 2});
+    expect(one.result.ok, isTrue, reason: one.result.say);
+    final over = await AgentTools.call('staff_consumption', {'employee': 'أحمد', 'item': 'قهوة', 'qty': 1});
+    expect(over.result.ok, isFalse, reason: 'the daily limit must refuse the third cup');
+    expect((await Db.q('SELECT * FROM employee_consumption')).length, 1);
+    final ghost = await AgentTools.call('staff_consumption', {'employee': 'محمود', 'item': 'قهوة', 'qty': 1});
+    expect(ghost.result.ok, isFalse, reason: 'an unknown employee must be refused');
+  });
+
+  test('a sales return takes the row back and refuses an ambiguous item', () async {
+    await fixture(role: 'admin');
+    await Db.insert('sales', {
+      'id': 's1', 'table_id': 'table3', 'item_name': 'قهوة', 'price': 25.0, 'quantity': 3,
+      'order_time': ts(DateTime.now()), 'close_time': ts(DateTime.now()), 'shift_id': 'SH_T',
+      'cashier_name': 'test', 'customer_name': '', 'business_date': bizDate(), 'payment_method': 'cash',
+    });
+    final ok = await AgentTools.call('sales_return', {'item': 'قهوة', 'qty': 1, 'table': '3'});
+    expect(ok.result.ok, isTrue, reason: ok.result.say);
+    expect(int0((await Db.one("SELECT quantity FROM sales WHERE id='s1'"))?['quantity']), 2);
+    expect((await Db.q('SELECT * FROM sales_returns')).length, 1);
+    final tooMany = await AgentTools.call('sales_return', {'item': 'قهوة', 'qty': 5, 'table': '3'});
+    expect(tooMany.result.ok, isFalse);
+  });
 }

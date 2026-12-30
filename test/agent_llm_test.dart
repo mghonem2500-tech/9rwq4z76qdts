@@ -104,6 +104,8 @@ void main() {
       'set_receipt_footer',
       'start_rental',
       'adjust_stock',
+      'staff_consumption',
+      'sales_return',
     };
     for (final t in AgentTools.all) {
       expect(t.needsConfirm, mustAsk.contains(t.name), reason: 'needsConfirm wrong for ${t.name}');

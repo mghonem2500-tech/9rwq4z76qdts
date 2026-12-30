@@ -1154,6 +1154,123 @@ class AgentTools {
         return AgentResult(true, 'أوامر مفتوحة: ${r.map((e) => '${e['n'] ?? ''} ${e['order_date']}').join('، ')}.', {'count': r.length});
       },
     ),
+    AgentTool(
+      name: 'staff_consumption',
+      label: 'استهلاك موظف',
+      permissions: const ['view_pos'],
+      needsConfirm: true,
+      description: 'يسجل صنف أخده موظف على حسابه، وبيرفض لو تعدى الحد اليومي.',
+      params: const {'employee': 'text', 'item': 'text', 'qty': 'number'},
+      run: (a) async {
+        final shift = await _needShift();
+        if (shift != null) return AgentResult.fail(shift);
+        final emp = '${a['employee'] ?? ''}'.trim();
+        if (emp.isEmpty) return AgentResult.fail('محتاج اسم الموظف.');
+        final known = await Db.one('SELECT employee_name FROM salary_employees WHERE employee_name=?', [emp]);
+        if (known == null) return AgentResult.fail('مفيش موظف بالاسم ده.');
+        final it = await _item(a['item']);
+        if (it == null) return AgentResult.fail('مفيش صنف بالاسم ده في المنيو.');
+        final q = int0(a['qty']);
+        if (q < 1) return AgentResult.fail('محتاج كمية.');
+        final now = DateTime.now();
+        final lim = await Db.one('SELECT limit_value FROM employee_consumption_limits WHERE item_name=?', ['${it['name']}']);
+        final used = await Db.one(
+            'SELECT COALESCE(SUM(quantity),0) s FROM employee_consumption WHERE employee_name=? AND item_name=? AND business_date=?',
+            [emp, '${it['name']}', bizDate(now)]);
+        if (lim != null && int0(used?['s']) + q > int0(lim['limit_value'])) {
+          return AgentResult.fail('تعدى الحد اليومي المسموح (${lim['limit_value']}) لصنف ${it['name']}.');
+        }
+        await Db.insert('employee_consumption', {
+          'id': newId('ec_'),
+          'employee_name': emp,
+          'item_name': '${it['name']}',
+          'quantity': q,
+          'date': ymd(now),
+          'time': ts(now),
+          'consumed_by': Session.name,
+          'shift_id': Session.shiftId,
+          'month': two(now.month),
+          'year': '${now.year}',
+          'business_date': bizDate(now),
+        });
+        return AgentResult(true, 'سجلت $q ${it['name']} لـ $emp.', {'employee': emp, 'qty': q});
+      },
+    ),
+    AgentTool(
+      name: 'sales_return',
+      label: 'مرتجع مبيعات',
+      permissions: const ['view_pos'],
+      needsConfirm: true,
+      description: 'يرجع صنف اتباع النهاردة. لو فيه أكتر من عملية بيع لنفس الصنف لازم تحدد الطاولة.',
+      params: const {'item': 'text', 'qty': 'number', 'table': 'table'},
+      run: (a) async {
+        final shift = await _needShift();
+        if (shift != null) return AgentResult.fail(shift);
+        final q = int0(a['qty']);
+        if (q < 1) return AgentResult.fail('محتاج كمية.');
+        final rows = await Db.q('SELECT * FROM sales WHERE business_date=? ORDER BY close_time DESC', [bizDate()]);
+        final want = norm('${a['item'] ?? ''}');
+        final tArg = '${a['table'] ?? ''}'.trim();
+        Map<String, Object?>? table;
+        if (tArg.isNotEmpty) {
+          table = await _table(tArg);
+          if (table == null) return AgentResult.fail('مفيش طاولة بالرقم أو الاسم ده.');
+        }
+        final hits = [
+          for (final r in rows)
+            if (norm('${r['item_name']}').contains(want) && (table == null || '${r['table_id']}' == '${table['id']}')) r
+        ];
+        if (hits.isEmpty) return AgentResult.fail('مفيش بيع لـ ${a['item']} النهاردة${table == null ? '' : ' على ${table['name']}'}.');
+        if (hits.length > 1 && table == null) {
+          final where = [for (final h in hits.take(5)) '${h['table_id']} (${int0(h['quantity'])})'].join('، ');
+          return AgentResult.fail('فيه ${hits.length} عملية بيع لـ ${a['item']} النهاردة. حدد الطاولة: $where');
+        }
+        final sale = hits.first;
+        final have = int0(sale['quantity']);
+        if (q > have) return AgentResult.fail('الكمية المباعة ${have} بس.');
+        final price = num0(sale['price']);
+        final now = DateTime.now();
+        await Db.insert('sales_returns', {
+          'id': newId('ret_'),
+          'sale_id': sale['id'],
+          'table_id': sale['table_id'],
+          'item_name': sale['item_name'],
+          'customer_name': sale['customer_name'],
+          'cashier_name': sale['cashier_name'],
+          'returned_by': Session.name,
+          'payment_method': sale['payment_method'],
+          'unit_price': price,
+          'returned_quantity': q,
+          'returned_total': price * q,
+          'reason': 'مرتجع من القهوجي',
+          'shift_id': Session.shiftId,
+          'business_date': bizDate(now),
+          'returned_at': ts(now),
+          'created_at': ts(now),
+        });
+        final left = have - q;
+        if (left <= 0) {
+          await Db.delete('sales', 'id=?', [sale['id']]);
+        } else {
+          await Db.update('sales', {'quantity': left}, 'id=?', [sale['id']]);
+        }
+        return AgentResult(true, 'رجعت $q ${sale['item_name']} بمبلغ ${money(price * q)}.', {'total': price * q});
+      },
+    ),
+    AgentTool(
+      name: 'stock_levels',
+      label: 'أرصدة المخزون',
+      permissions: const ['view_inventory'],
+      description: 'أرصدة المخزون كلها.',
+      run: (_) async {
+        final r = await Db.q('SELECT name, stock, unit FROM inventory ORDER BY name');
+        if (r.isEmpty) return AgentResult.fail('المخزون فاضي.');
+        return AgentResult(
+            true,
+            'المخزون: ${r.take(15).map((e) => '${e['name']} ${num0(e['stock'])} ${e['unit'] ?? ''}').join('، ')}${r.length > 15 ? ' وكمان ${r.length - 15}' : ''}.',
+            {'count': r.length});
+      },
+    ),
   ];
 
   static AgentTool? byName(String name) {
