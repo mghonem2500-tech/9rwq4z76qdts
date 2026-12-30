@@ -5,6 +5,8 @@ import 'core.dart';
 import 'extras.dart';
 import 'home.dart';
 import 'assistant_ai.dart';
+import 'agent_tools.dart';
+import 'agent_inspector.dart';
 import 'main.dart';
 import 'tables.dart';
 
@@ -659,6 +661,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   int recSec = 0;
   int learnPct = 0, learnPhrases = 0, learnLocal = 0, learnTotal = 0;
   ParsedCommand? pending;
+  AgentTurn? lastTurn;
 
   @override
   void initState() {
@@ -907,6 +910,47 @@ class _AssistantSheetState extends State<AssistantSheet> {
     }
   }
 
+  /// One short Arabic sentence describing what the parser understood, for the inspector.
+  String _describe(ParsedCommand cmd) {
+    final bits = <String>[];
+    switch (cmd.kind) {
+      case 'order':
+        bits.add(cmd.newTable ? 'فتح طاولة جديدة' : 'إضافة أصناف');
+        break;
+      case 'open':
+        bits.add('فتح طاولة');
+        break;
+      case 'open_new':
+        bits.add('فتح طاولة جديدة');
+        break;
+      case 'remove':
+        bits.add('شيل أصناف');
+        break;
+      case 'query':
+        bits.add('سؤال عن البيانات');
+        break;
+      case 'salary':
+        bits.add('صرف راتب');
+        break;
+      case 'expense':
+        bits.add('تسجيل مصروف');
+        break;
+      case 'customer':
+        bits.add('اسم عميل على الطاولة');
+        break;
+      default:
+        bits.add('مش متأكد إيه المطلوب');
+    }
+    if (cmd.table != null) bits.add('الطاولة: ${cmd.table!['name']}');
+    if (cmd.askWhich) bits.add('الطاولة: لسه محتاجة تحديد');
+    if (cmd.customer.isNotEmpty) bits.add('العميل: ${cmd.customer}');
+    if (cmd.lines.isNotEmpty) bits.add('الأصناف: ${cmd.lines.map((l) => '${l.qty} ${l.item['name']}').join('، ')}');
+    if (cmd.query.isNotEmpty) bits.add('السؤال: ${cmd.query}');
+    if (cmd.arg.isNotEmpty && cmd.kind != 'query') bits.add('التفاصيل: ${cmd.arg}');
+    if (cmd.amount > 0) bits.add('المبلغ: ${money(cmd.amount)}');
+    return bits.join(' · ');
+  }
+
   void notAllowed(List<String> keys) {
     final label = keys.map((k) => permLabels[k]).whereType<String>().join(' أو ');
     say('معلش يا ${Session.name}، العملية دي محتاجة صلاحية «$label». كلم المدير يفعّلها لك.', keys: []);
@@ -992,6 +1036,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
     if (!cmd.newTable && cmd.table == null && lastTableId != null && (cmd.kind == 'order' || cmd.kind == 'unknown') && RegExp(r'(عليها|عليه|نفسها|كمان|كمل|ضيف علي)').hasMatch(n)) {
       cmd.table = await _tableById(lastTableId);
     }
+    // what the inspector shows as "فهمت"
+    lastTurn = AgentTurn(t, _describe(cmd));
     // every action runs on the logged-in user's own permissions: no more, no less
     final need = permsFor(cmd.kind, cmd.query);
     if (!canAny(need)) return notAllowed(need);
@@ -1166,22 +1212,31 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 say('محتاج أعرف الطاولة الأول.', keys: ['not_understood']);
                 return;
               }
+              final turn = lastTurn ?? AgentTurn('', '');
               if (cmd.customer.isNotEmpty) {
-                await Db.update('tables_config', {'customer_name': cmd.customer}, 'id=?', [table['id']], rowId: '${table['id']}');
+                turn.steps.add(await AgentTools.call('set_customer', {'table': '${table['id']}', 'name': cmd.customer}));
               }
-              for (final l in cmd.lines) {
-                final err = await addOrderLine('${table['id']}', l.item, l.qty);
-                if (err != null) {
-                  say(err);
-                  return;
-                }
-              }
-              if (cmd.customer.isNotEmpty) {
-                await Db.update('orders', {'customer_name': cmd.customer}, 'table_id=?', [table['id']]);
+              if (cmd.lines.isNotEmpty) {
+                turn.steps.add(await AgentTools.call('add_items', {
+                  'table': '${table['id']}',
+                  'lines': [
+                    for (final l in cmd.lines) {'item': '${l.item['name']}', 'qty': l.qty}
+                  ],
+                }));
               }
               lastTableId = '${table['id']}';
+              final failed = turn.steps.where((s) => !s.result.ok).toList();
+              if (failed.isNotEmpty) {
+                say(failed.last.result.say, keys: ['not_understood']);
+                return;
+              }
               final done = cmd.lines.isEmpty ? 'فتحت ${table['name']}$who' : 'اتضاف $desc على ${table['name']}$who';
-              say('تمام يا معلمي، $done.', keys: ['added'], tail: cmd.lines.isEmpty ? '${table['name']}' : desc);
+              say('تمام يا معلمي، $done.',
+                  keys: ['added'],
+                  tail: cmd.lines.isEmpty ? '${table['name']}' : desc,
+                  actions: [
+                    ('شفت ${turn.steps.length} أداة · التفاصيل', () => AgentInspectorSheet.show(context, turn)),
+                  ]);
             }
           ),
           (
@@ -1242,13 +1297,13 @@ class _AssistantSheetState extends State<AssistantSheet> {
       (
         'تأكيد',
         () async {
-          final now = DateTime.now();
-          await Db.insert('salaries', {
-            'id': newId('sal_'), 'employee_id': e['id'], 'employee_name': e['employee_name'], 'amount': amt, 'paid_amount': amt,
-            'date': ymd(now), 'paid_by': Session.name, 'notes': '', 'status': 'paid', 'shift_id': Session.shiftId,
-            'month': two(now.month), 'year': '${now.year}', 'business_date': bd, 'time': ts(now),
-          });
-          say('تمام يا معلمي، اتصرف ${money(amt)} لـ ${e['employee_name']}.', keys: ['ok'], tail: '${e['employee_name']}');
+          final turn = lastTurn ?? AgentTurn('', '');
+          final step = await AgentTools.call('pay_salary', {'employee': '${e['employee_name']}'});
+          turn.steps.add(step);
+          say(step.result.say,
+              keys: [step.result.ok ? 'ok' : 'not_understood'],
+              tail: '${e['employee_name']}',
+              actions: [('شفت أداة · التفاصيل', () => AgentInspectorSheet.show(context, turn))]);
         }
       ),
       ('إلغاء', () => say('تمام، لغيت.', keys: ['cancelled'])),
@@ -1263,12 +1318,13 @@ class _AssistantSheetState extends State<AssistantSheet> {
       (
         'تأكيد',
         () async {
-          final now = DateTime.now();
-          await Db.insert('expenses', {
-            'id': newId('exp_'), 'shift_id': Session.shiftId, 'description': desc, 'amount': amount, 'time': ts(now),
-            'business_date': bizDate(now), 'cashier': Session.name, 'month': two(now.month), 'year': '${now.year}',
-          });
-          say('تمام، اتسجل مصروف ${money(amount)} على $desc.', keys: ['ok'], tail: desc);
+          final turn = lastTurn ?? AgentTurn('', '');
+          final step = await AgentTools.call('add_expense', {'description': desc, 'amount': amount});
+          turn.steps.add(step);
+          say(step.result.say,
+              keys: [step.result.ok ? 'ok' : 'not_understood'],
+              tail: desc,
+              actions: [('شفت أداة · التفاصيل', () => AgentInspectorSheet.show(context, turn))]);
         }
       ),
       ('إلغاء', () => say('تمام، لغيت.', keys: ['cancelled'])),
@@ -1288,58 +1344,25 @@ class _AssistantSheetState extends State<AssistantSheet> {
   }
 
   Future<void> answerQuery(String q) async {
-    final bd = bizDate();
-    if (q == 'sales') {
-      final st = await Biz.stats(bd);
-      final total = money(st['total_sales']!);
-      return say('مبيعات النهارده $total في ${st['count']!.round()} عملية، والمصروفات ${money(st['expenses']!)}.',
-          keys: ['sales_today'], tail: '$total جنيه، في ${st['count']!.round()} عملية');
-    }
-    if (q == 'drawer') {
-      if (Session.shift == null) return say('مفيش وردية مفتوحة.', keys: ['no_shift']);
-      final st = await Biz.stats(bd);
-      final cash = money(st['expected']!);
-      return say('كاش الدرج المتوقع دلوقتي $cash.', keys: ['drawer_is'], tail: '$cash جنيه');
-    }
-    if (q == 'low') {
-      final low = await lowStock();
-      if (low.isEmpty) return say('مفيش نواقص في المخزون.', keys: ['no_low']);
-      final names = low.take(8).map((e) => '${e['name']} (${num0(e['stock'])})').join('، ');
-      return say('النواقص: $names.', keys: ['low_intro'], tail: names);
-    }
-    if (q == 'open') {
-      final r = await Db.q('SELECT (SELECT name FROM tables_config x WHERE x.id=o.table_id) name, SUM(price*quantity) t FROM orders o GROUP BY table_id');
-      if (r.isEmpty) return say('مفيش طاولات مفتوحة.', keys: ['no_open']);
-      final names = r.map((e) => '${e['name']} ${money(num0(e['t']))}').join('، ');
-      return say('الطاولات المفتوحة: $names.', keys: ['open_intro'], tail: names);
-    }
-    if (q == 'sales_y' || q == 'expenses_y' || q == 'summary' || q == 'summary_y') {
-      final day = (q == 'sales_y' || q == 'summary_y') ? bizDate(DateTime.now().subtract(const Duration(days: 1))) : bd;
-      final st = await Biz.stats(day);
-      final total = money(st['total_sales']!);
-      final exp = money(st['expenses']!);
-      if (q == 'sales_y') return say('مبيعات امبارح $total في ${st['count']!.round()} عملية.', keys: ['sales_today'], tail: '$total جنيه');
-      if (q == 'expenses_y') return say('مصاريف امبارح $exp.', keys: ['sales_today'], tail: '$exp جنيه');
-      return say('ملخص $day: مبيعات $total، مصروفات $exp، صافي ${money(st['total_sales']! - st['expenses']!)}، عدد العمليات ${st['count']!.round()}.',
-          keys: ['sales_today'], tail: '$total جنيه');
-    }
-    if (q == 'expenses') {
-      final st = await Biz.stats(bd);
-      final exp = money(st['expenses']!);
-      return say('مصاريف النهارده $exp.', keys: ['sales_today'], tail: '$exp جنيه');
-    }
-    if (q == 'salary') {
-      final r = await Db.q('SELECT employee_name, paid_amount FROM salaries WHERE business_date=?', [bd]);
-      final tot = r.fold<double>(0, (x, e) => x + num0(e['paid_amount']));
-      if (r.isEmpty) return say('مفيش رواتب اتصرفت النهارده.', keys: ['no_low']);
-      return say('رواتب النهارده ${money(tot)} لـ ${r.map((e) => '${e['employee_name']}').join('، ')}.', keys: ['sales_today'], tail: money(tot));
-    }
-    if (q == 'top') {
-      final r = await Db.q('SELECT item_name, SUM(quantity) q, SUM(price*quantity) t FROM sales WHERE business_date=? GROUP BY item_name ORDER BY q DESC LIMIT 5', [bd]);
-      if (r.isEmpty) return say('مفيش مبيعات النهارده لسه.', keys: ['no_low']);
-      final names = r.map((e) => '${e['item_name']} (${int0(e['q'])})').join('، ');
-      return say('الأكتر مبيعاً النهارده: $names.', keys: ['open_intro'], tail: names);
-    }
+    final turn = lastTurn ?? AgentTurn('', '');
+    final (tool, args, keys) = switch (q) {
+      'sales' => ('sales_today', <String, dynamic>{}, ['sales_today']),
+      'sales_y' => ('summary', {'day': 'yesterday'}, ['sales_today']),
+      'drawer' => ('drawer_cash', <String, dynamic>{}, ['drawer_is']),
+      'low' => ('low_stock', <String, dynamic>{}, ['low_intro']),
+      'open' => ('open_tables', <String, dynamic>{}, ['open_intro']),
+      'expenses' => ('expenses_today', <String, dynamic>{}, ['sales_today']),
+      'salary' => ('salaries_today', <String, dynamic>{}, ['sales_today']),
+      'top' => ('top_items', <String, dynamic>{}, ['open_intro']),
+      'summary' => ('summary', {'day': 'today'}, ['sales_today']),
+      'summary_y' => ('summary', {'day': 'yesterday'}, ['sales_today']),
+      _ => ('sales_today', <String, dynamic>{}, ['sales_today']),
+    };
+    final step = await AgentTools.call(tool, args);
+    turn.steps.add(step);
+    say(step.result.say,
+        keys: step.result.ok ? keys : ['not_understood'],
+        actions: [('شفت أداة · التفاصيل', () => AgentInspectorSheet.show(context, turn))]);
   }
 
   @override
