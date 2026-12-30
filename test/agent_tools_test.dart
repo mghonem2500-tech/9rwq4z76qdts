@@ -14,6 +14,9 @@ void main() {
   late Directory dir;
 
   Future<void> fixture({required String role}) async {
+    open.overrideFor(OperatingSystem.linux, () => DynamicLibrary.open('libsqlite3.so.0'));
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
     dir = Directory.systemTemp.createTempSync('cafe-tools');
     final path = '${dir.path}/cafe.db';
     await Db.createEmptyFromSchema(path, File('assets/schema.sql').readAsStringSync());
