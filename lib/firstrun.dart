@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'core.dart';
 import 'extras.dart' show gold;
 import 'main.dart';
+import 'backup.dart';
 
 /// Shown on an empty install (no users). Connects with the built-in key, shows how many rows will come down,
 /// and downloads only after the user confirms. Never runs on a phone that already has data.
@@ -176,6 +177,35 @@ class _FirstRunPageState extends State<FirstRunPage> {
                   padding: EdgeInsets.all(8),
                   child: Text('تحميل بيانات الكافيه',
                       style: TextStyle(fontSize: 18)))),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+              onPressed: busy
+                  ? null
+                  : () async {
+                      final ok = await confirmDlg(context,
+                          'الاستيراد بيستخدم نسخة قاعدة بيانات من جهازك بدل التحميل من السيرفر. نكمل؟');
+                      if (ok != true) return;
+                      setState(() => msg = 'بيستورد الملف...');
+                      final err = await DbBackup.pickAndImport();
+                      if (!mounted) return;
+                      if (err != null) {
+                        setState(() => msg = err);
+                        return;
+                      }
+                      final n = int0((await Db.one('SELECT COUNT(*) n FROM users'))?['n']);
+                      if (n == 0) {
+                        setState(() => msg = 'الملف اتحمّل بس مفيش مستخدمين جواه.');
+                        return;
+                      }
+                      Sync.start();
+                      if (!mounted) return;
+                      Navigator.of(context).pushReplacement(
+                          MaterialPageRoute(builder: (_) => const LoginPage()));
+                    },
+              icon: const Icon(Icons.restore, color: gold),
+              label: const Padding(
+                  padding: EdgeInsets.all(8),
+                  child: Text('استيراد قاعدة بيانات من الجهاز', style: TextStyle(fontSize: 16)))),
           if (busy && progress == null)
             const Padding(
                 padding: EdgeInsets.only(top: 12),

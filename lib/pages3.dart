@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
 import 'package:flutter/material.dart';
 import 'core.dart';
+import 'backup.dart';
 import 'assistant_ai.dart';
 import 'extras.dart';
 import 'pages2.dart';
@@ -517,6 +518,30 @@ class _GeneralSettingsState extends State<_GeneralSettings> {
                     },
                   ),
                 )),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Wrap(spacing: 10, runSpacing: 8, children: [
+            OutlinedButton.icon(
+              icon: const Icon(Icons.save_alt, size: 18),
+              label: const Text('تصدير قاعدة البيانات'),
+              onPressed: () async {
+                final path = await DbBackup.export();
+                if (c.mounted) toast(c, 'اتعملت نسخة: ${path.split('/').last}');
+              },
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.restore, size: 18),
+              label: const Text('استيراد قاعدة البيانات'),
+              onPressed: () async {
+                final ok = await confirmDlg(c, 'الاستيراد بيستبدل البيانات الحالية بالملف اللي هتختاره. بنعمل نسخة أمان من الحالية الأول. نكمل؟');
+                if (ok != true) return;
+                final err = await DbBackup.pickAndImport();
+                if (!c.mounted) return;
+                toast(c, err ?? 'تم الاستيراد. اقفل التطبيق وافتحه تاني.', ok: err == null);
+              },
+            ),
+          ]),
+        ),
         TextField(controller: site, decoration: const InputDecoration(labelText: 'اسم النظام')),
         const SizedBox(height: 10),
         TextField(controller: cafe, decoration: const InputDecoration(labelText: 'اسم الكافيه')),
