@@ -376,7 +376,7 @@ void main() {
     chat = AgentChat(streamer: (key, id, onText) async {
       keys.add(key);
       if (key == 'bad-key') {
-        chat.lastError = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+        chat.lastError = 'Request had invalid authentication credentials. (HTTP 401)';
         return AgentRound.fail();
       }
       return AgentRound(text: 'ماشي');
@@ -580,9 +580,15 @@ void main() {
   });
 
   test('a rejected key says so, and only then', () {
-    const bad = 'API key not valid. Please pass a valid API key. (HTTP 400)';
-    expect(classifyFailure(bad).name, 'auth');
-    expect(failureMessage(bad).contains('المفتاح مرفوض'), isTrue);
+    // A 401 is the key itself being refused. A 400 API_KEY_INVALID is Google refusing a
+    // model id for this key, which is walkable and must never read as a bad key.
+    const unauth = 'Request had invalid authentication credentials. (HTTP 401)';
+    expect(classifyFailure(unauth).name, 'auth');
+    expect(failureMessage(unauth).contains('المفتاح مرفوض'), isTrue);
+    const modelRefused = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+    expect(classifyFailure(modelRefused).name, 'notFound',
+        reason: 'a 400 API_KEY_INVALID is a model refusal, so it walks the table');
+    expect(failureMessage(modelRefused).contains('المفتاح مرفوض'), isFalse);
     expect(classifyFailure('RESOURCE_EXHAUSTED: quota exceeded (HTTP 429)').name, 'quota');
     expect(classifyFailure('model is overloaded (HTTP 503)').name, 'busy');
     expect(classifyFailure('مش قادر أوصل بجوجل. اتأكد من النت.').name, 'network');
