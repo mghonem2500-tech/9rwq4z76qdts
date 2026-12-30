@@ -225,7 +225,8 @@ class AiConfig {
     return touched;
   }
 
-  bool get ready => on && key.trim().isNotEmpty;
+  // In offline mode القهوجي keeps working on its local rules only: no network calls.
+  bool get ready => on && key.trim().isNotEmpty && !Prefs.offline.value;
   String get familyLabel => family == 'gemma4' ? 'Gemma 4' : 'Gemini 3.5 Flash';
 }
 

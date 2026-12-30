@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'core.dart';
 import 'main.dart';
+import 'home.dart';
 import 'pages2.dart';
 import 'pages2.dart' show sumCard;
 import 'extras.dart' show gold;
@@ -28,6 +29,25 @@ class ShiftsPage extends StatelessWidget {
     return start + cash - num0(r?['exp']) - num0(r?['sal']);
   }
 
+  /// Offline mode: the shift is a local row that syncs later. One device, so there is
+  /// no second phone to disagree with, and nothing waits for the network.
+  static Future<String?> _openShiftLocal(Map<String, Object?> fields) async {
+    final already = await Db.one("SELECT * FROM shifts WHERE status='open' LIMIT 1");
+    if (already != null) return 'فيه وردية مفتوحة بالفعل باسم ${already['cashier_name']}';
+    await Db.insert('shifts', fields, idCol: 'shift_id');
+    await Session.loadShift();
+    return null;
+  }
+
+  static Future<String?> _closeShiftLocal(Map<String, Object?> fields) async {
+    final s = Session.shift;
+    if (s == null) return 'مفيش وردية مفتوحة.';
+    final id = '${s['shift_id']}';
+    await Db.update('shifts', fields, 'shift_id=?', [id], rowId: id);
+    await Session.loadShift();
+    return null;
+  }
+
   static Future<void> open(BuildContext c) async {
     final v = await askText(c, 'فتح وردية: رصيد بداية الدرج', num: true, hint: 'مبلغ الكاش');
     final amt = double.tryParse(v ?? '');
@@ -38,7 +58,7 @@ class ShiftsPage extends StatelessWidget {
     }
     if (!c.mounted) return;
     final now = DateTime.now();
-    final result = await withBusy(c, 'بنسجل فتح الوردية على السيرفر...', () => Sync.changeShift({
+    final fields = <String, Object?>{
       'shift_id': 'SH_${newId()}',
       'cashier_name': Session.name,
       'start_time': ts(now),
@@ -47,7 +67,10 @@ class ShiftsPage extends StatelessWidget {
       'shift_type': 'cashier',
       'business_date': bizDate(now),
       'cashier_id': Session.user['id'],
-    }, opening: true));
+    };
+    final result = Prefs.offline.value
+        ? await _openShiftLocal(fields)
+        : await withBusy(c, 'بنسجل فتح الوردية على السيرفر...', () => Sync.changeShift(fields, opening: true));
     if (result != null && c.mounted) toast(c, result);
   }
 
@@ -64,12 +87,15 @@ class ShiftsPage extends StatelessWidget {
     final exp = await showDialog<double>(context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
     if (exp == null) return;
     if (!c.mounted) return;
-    final result = await withBusy(c, 'بنسجل قفل الوردية على السيرفر...', () => Sync.changeShift({
+    final fields = <String, Object?>{
       'shift_id': s['shift_id'],
       'status': 'closed',
       'end_time': ts(DateTime.now()),
       'end_cash_expected': exp,
-    }, opening: false));
+    };
+    final result = Prefs.offline.value
+        ? await _closeShiftLocal(fields)
+        : await withBusy(c, 'بنسجل قفل الوردية على السيرفر...', () => Sync.changeShift(fields, opening: false));
     if (result != null && c.mounted) toast(c, result);
   }
 

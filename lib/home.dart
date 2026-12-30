@@ -14,11 +14,17 @@ class Prefs {
   static final moreGrid = ValueNotifier<bool>(true);
   /// Weak phones: no entrance animation, no translucency, no shimmer.
   static final reduceFx = ValueNotifier<bool>(false);
+  /// Offline mode: one device. Sync keeps uploading the data as a backup, but nothing
+  /// waits for the network: shifts open and close locally, the app never pulls (a pull
+  /// is only for restoring after an import), and the update check and القهوجي's AI
+  /// stay off until the mode is switched back.
+  static final offline = ValueNotifier<bool>(false);
   static Future<void> load() async {
     try {
       buffet.value = await getSetting('buffet_enabled', '1') == '1';
       moreGrid.value = await getSetting('more_grid', '1') == '1';
       reduceFx.value = await getSetting('reduce_fx', '0') == '1';
+      offline.value = (await Db.kv('offline_mode')) == '1';
     } catch (_) {}
   }
 
@@ -30,6 +36,11 @@ class Prefs {
   static Future<void> setMoreGrid(bool v) async {
     moreGrid.value = v;
     await putSetting('more_grid', v ? '1' : '0');
+  }
+
+  static Future<void> setOffline(bool v) async {
+    offline.value = v;
+    await Db.setKv('offline_mode', v ? '1' : '0');
   }
 
   static Future<void> setBuffet(bool v) async {

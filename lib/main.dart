@@ -72,7 +72,8 @@ Future<void> main() async {
   if (home is! FirstRunPage) Sync.start();
   await Prefs.load();
   runApp(CafeApp(home: home));
-  Updater.silentCheck().then((_) => showUpdatePromptIfAvailable());
+  // Offline mode never checks for an update: it stays off until the mode is switched back.
+  if (!Prefs.offline.value) Updater.silentCheck().then((_) => showUpdatePromptIfAvailable());
 }
 
 bool can(String key) {
@@ -383,9 +384,12 @@ class Sync {
         lastError = 'daily_consumption: $err';
       }
       // Order he set on 2026-12-04: pull first, then push. A pull never overwrites a row that is still queued locally.
-      if (force ||
-          _lastPull == null ||
-          DateTime.now().difference(_lastPull!).inMinutes >= 3) {
+      // Offline mode is one device: the server is a backup target, so the app uploads
+      // but never pulls. A pull is only for restoring after a reinstall or an import.
+      if (!Prefs.offline.value &&
+          (force ||
+              _lastPull == null ||
+              DateTime.now().difference(_lastPull!).inMinutes >= 3)) {
         _pulling = true;
         try {
           await _pull(conf);

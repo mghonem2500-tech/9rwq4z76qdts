@@ -501,6 +501,22 @@ class _GeneralSettingsState extends State<_GeneralSettings> {
                     onChanged: (v) => Prefs.setReduceFx(v),
                   ),
                 )),
+        ValueListenableBuilder<bool>(
+            valueListenable: Prefs.offline,
+            builder: (c, on, _) => Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: luxGlass(r: 16, active: on),
+                  child: SwitchListTile(
+                    title: const Text('تشغيل أوفلاين'),
+                    subtitle: const Text('جهاز واحد. المزامنة تفضل بترفع الداتا على النت كنسخة احتياطية، بس مفيش حاجة بتستنى الشبكة: الوردية تفتح وتقفل محلياً، والتطبيق مبيجيبش داتا من السيرفر (الاسترجاع بيبقى بالاستيراد)، وتحديث التطبيق والقهوجي الذكي بيقفوا لحد ما ترجع تشيل العلامة.'),
+                    secondary: Icon(on ? Icons.cloud_off : Icons.cloud_queue, color: gold),
+                    value: on,
+                    onChanged: (v) async {
+                      await Prefs.setOffline(v);
+                      if (c.mounted) toast(c, v ? 'أوفلاين شغال: جهاز واحد، والمزامنة بترفع بس' : 'رجع أونلاين: المزامنة الكاملة رجعت');
+                    },
+                  ),
+                )),
         TextField(controller: site, decoration: const InputDecoration(labelText: 'اسم النظام')),
         const SizedBox(height: 10),
         TextField(controller: cafe, decoration: const InputDecoration(labelText: 'اسم الكافيه')),
