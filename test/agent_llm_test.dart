@@ -162,6 +162,8 @@ void main() {
   });
 
   test('a quota failure on the chosen model fails over and rests it', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
     await putSetting('ai_enabled', '1');
     await putSetting('ai_family', 'gemini_flash');
     await Db.setKv('ai_key', 'test-key');
@@ -187,6 +189,8 @@ void main() {
   });
 
   test('a model the key cannot reach fails over too', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
     await putSetting('ai_enabled', '1');
     await putSetting('ai_family', 'gemini_flash');
     await Db.setKv('ai_key', 'test-key');
@@ -208,6 +212,8 @@ void main() {
   });
 
   test('both models failing gives Google\'s words and no fake answer', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
     await putSetting('ai_enabled', '1');
     await putSetting('ai_family', 'gemini_flash');
     await Db.setKv('ai_key', 'test-key');
