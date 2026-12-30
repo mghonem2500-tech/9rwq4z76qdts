@@ -32,6 +32,23 @@ class Native {
     } catch (_) {}
   }
 
+  /// Voice note recording, done by the app's own Android code (no plugin).
+  static Future<bool> startNote() async {
+    try {
+      return await _c.invokeMethod<bool>('startNote') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<String?> stopNote() async {
+    try {
+      return await _c.invokeMethod<String>('stopNote');
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<bool> notifGranted() async {
     try {
       return await _c.invokeMethod<bool>('notifGranted') ?? true;

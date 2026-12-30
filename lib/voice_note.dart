@@ -1,82 +1,78 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:path_provider/path_provider.dart';
-import 'package:record/record.dart';
+import 'native.dart';
 
 /// A voice note sent to the model as audio, not as text: the phone's speech engine
-/// mangles the Egyptian dialect, the model does not. The file is wav (16k mono) because
-/// that is what the model takes without a container argument.
+/// mangles the Egyptian dialect, the model does not.
+///
+/// The recording itself is the app's own Android code (AudioRecord + a wav header), so
+/// there is no extra plugin to break: [Native.startNote] starts it and [Native.stopNote]
+/// hands back the file path.
 class VoiceNote {
-  static AudioRecorder? _rec;
-  static String? _path;
   static DateTime? _started;
+  static bool _on = false;
+  static String? lastError;
 
-  static bool get recording => _path != null;
+  static bool get recording => _on;
   static int get seconds => _started == null ? 0 : DateTime.now().difference(_started!).inSeconds;
 
-  /// True when the phone will let us record at all.
-  static Future<bool> allowed() async {
-    try {
-      final r = _rec ??= AudioRecorder();
-      return await r.hasPermission();
-    } catch (_) {
-      return false;
-    }
-  }
-
   static Future<bool> start() async {
-    if (recording) return true;
-    try {
-      final r = _rec ??= AudioRecorder();
-      if (!await r.hasPermission()) return false;
-      final dir = await getTemporaryDirectory();
-      final p = '${dir.path}/note_${DateTime.now().millisecondsSinceEpoch}.wav';
-      await r.start(const RecordConfig(encoder: AudioEncoder.wav, sampleRate: 16000, numChannels: 1), path: p);
-      _path = p;
-      _started = DateTime.now();
-      return true;
-    } catch (_) {
-      _path = null;
-      _started = null;
+    if (_on) return true;
+    lastError = null;
+    final ok = await Native.startNote();
+    if (!ok) {
+      lastError = 'محتاج إذن الميكروفون عشان أسجل ملاحظة صوتية.';
       return false;
     }
+    _on = true;
+    _started = DateTime.now();
+    return true;
   }
 
   /// Stops and returns the audio as base64 for the model, plus how long it ran.
+  /// Anything under a second, or over a minute, is refused with a reason.
   static Future<({String b64, String mime, int seconds})?> stop() async {
-    final p = _path;
     final started = _started;
-    _path = null;
+    _on = false;
     _started = null;
-    if (p == null) return null;
+    lastError = null;
+    final path = await Native.stopNote();
+    if (path == null || path.isEmpty) {
+      lastError = 'مسمعتش حاجة. جرّب تاني واتكلم أقرب للميكروفون.';
+      return null;
+    }
     try {
-      await (_rec ??= AudioRecorder()).stop();
-      final f = File(p);
-      if (!f.existsSync()) return null;
+      final f = File(path);
+      if (!f.existsSync()) {
+        lastError = 'الملاحظة ضاعت وأنا بسجل. جرّب تاني.';
+        return null;
+      }
       final bytes = await f.readAsBytes();
       try {
         f.deleteSync();
       } catch (_) {}
-      if (bytes.length < 2000) return null; // a tap, not a sentence
       final secs = started == null ? 0 : DateTime.now().difference(started).inSeconds;
+      if (bytes.length < 6000) {
+        lastError = 'الرسالة الصوتية قصيرة أوي، جرّب تاني.';
+        return null;
+      }
+      if (bytes.length > 3200000) {
+        lastError = 'الرسالة طويلة أوي، خليها أقل من دقيقة.';
+        return null;
+      }
       return (b64: base64Encode(bytes), mime: 'audio/wav', seconds: secs);
     } catch (_) {
+      lastError = 'مش عارف أقرا التسجيل. جرّب تاني.';
       return null;
     }
   }
 
   static Future<void> cancel() async {
-    final p = _path;
-    _path = null;
+    _on = false;
     _started = null;
     try {
-      await (_rec ??= AudioRecorder()).stop();
+      await Native.stopNote();
     } catch (_) {}
-    if (p != null) {
-      try {
-        File(p).deleteSync();
-      } catch (_) {}
-    }
   }
 }

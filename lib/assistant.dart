@@ -972,7 +972,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       final note = await VoiceNote.stop();
       if (mounted) setState(() => noteRec = false);
       if (note == null) {
-        say('الرسالة الصوتية قصيرة أوي، جرّب تاني.', keys: ['not_understood']);
+        say(VoiceNote.lastError ?? 'الرسالة الصوتية قصيرة أوي، جرّب تاني.', keys: ['not_understood']);
         return;
       }
       add(_Msg('🎤 ملاحظة صوتية (${note.seconds} ث)', true));
@@ -984,10 +984,6 @@ class _AssistantSheetState extends State<AssistantSheet> {
       if (!done) say('مش عارف أفهم الملاحظة دلوقتي. جرّب تاني أو اكتب.', keys: ['not_understood']);
       return;
     }
-    if (!await VoiceNote.allowed()) {
-      say('محتاج إذن الميكروفون عشان أسجل ملاحظة صوتية.', keys: ['mic_off']);
-      return;
-    }
     try {
       await Voice.stop();
     } catch (_) {}
@@ -995,7 +991,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
       if (mounted) setState(() => noteRec = true);
       say('سجل يا معلمي، واضغط الزرار تاني عشان أبعت.', keys: ['ok']);
     } else {
-      say('مش عارف أسجل دلوقتي. جرّب تاني أو اكتب.', keys: ['mic_off']);
+      say(VoiceNote.lastError ?? 'مش عارف أسجل دلوقتي. جرّب تاني أو اكتب.', keys: ['mic_off']);
     }
   }
 
