@@ -340,7 +340,12 @@ void main() {
 
   test('a staff consumption is recorded and the daily limit holds', () async {
     await fixture(role: 'admin');
-    await Db.insert('employee_consumption_limits', {'item_name': 'قهوة', 'limit_value': 2});
+    await Db.insert('employee_consumption_limits', {
+      'item_name': 'قهوة',
+      'limit_value': 2,
+      'updated_at': ts(DateTime.now()),
+      'updated_by': 'test',
+    });
     final one = await AgentTools.call('staff_consumption', {'employee': 'أحمد', 'item': 'قهوة', 'qty': 2});
     expect(one.result.ok, isTrue, reason: one.result.say);
     final over = await AgentTools.call('staff_consumption', {'employee': 'أحمد', 'item': 'قهوة', 'qty': 1});
