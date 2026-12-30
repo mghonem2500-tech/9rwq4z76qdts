@@ -1154,6 +1154,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
           // 3) the model decides and calls the real tools; anything it cannot
           //    answer stays on the old JSON-intent path below.
           if (await toolTurn(t)) return;
+          if (chat.capped) {
+            chat.capped = false;
+            return say('القهوجي مشغول شوية من كتر الطلبات، جرّب تاني بعد دقيقة.', keys: ['not_understood']);
+          }
           // 4) ask the AI, and remember the answer so the next time is local
           final ai = await aiCommand(t);
           if (ai != null) {

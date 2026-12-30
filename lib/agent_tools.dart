@@ -8,6 +8,7 @@ import 'home.dart' show Prefs, lowStock, addOrderLine;
 import 'main.dart' show can, permLabels, permsOf, Sync;
 import 'pages.dart' show ShiftsPage, adminExpenseForPayment;
 import 'tables.dart' show clearCustomerIfEmpty, closeTable;
+import 'updater.dart' show Updater;
 
 /// One thing القهوجي can do. Every tool runs the same code the screen runs, checks the
 /// same permission the screen checks, and never invents a row: when the table, item,
@@ -925,6 +926,105 @@ class AgentTools {
         });
         await Db.update('inventory', {'stock': v}, 'id=?', ['${m['id']}'], rowId: '${m['id']}');
         return AgentResult(true, 'جردت ${m['name']}: من ${num0(old)} لـ ${num0(v)} ${m['unit'] ?? ''}.', {'from': old, 'to': v});
+      },
+    ),
+    AgentTool(
+      name: 'set_shop_name',
+      label: 'اسم الكافيه',
+      permissions: const ['manage_users'],
+      needsConfirm: true,
+      description: 'يغيّر اسم الكافيه اللي بيظهر في الإعدادات والفواتير. للمدير بس.',
+      params: const {'name': 'text'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('تغيير الإعدادات للمدير بس.');
+        final n = '${a['name'] ?? ''}'.trim();
+        if (n.isEmpty) return AgentResult.fail('محتاج الاسم.');
+        await putSetting('cafe_name', n);
+        return AgentResult(true, 'اسم الكافيه بقى $n.', {'name': n});
+      },
+    ),
+    AgentTool(
+      name: 'set_tax',
+      label: 'نسبة الضريبة',
+      permissions: const ['manage_users'],
+      needsConfirm: true,
+      description: 'يظبط نسبة الضريبة، وصفر معناها إن الضريبة تتقفل. للمدير بس.',
+      params: const {'rate': 'number'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('تغيير الضريبة للمدير بس.');
+        final r = num0(a['rate']);
+        if (r < 0 || r > 100) return AgentResult.fail('النسبة لازم تكون بين 0 و100.');
+        await putSetting('tax_rate', r == 0 ? '0' : '${r % 1 == 0 ? r.toInt() : r}');
+        await putSetting('tax_enabled', r > 0 ? '1' : '0');
+        return AgentResult(true, r > 0 ? 'الضريبة بقت $r% وشغالة.' : 'قفلت الضريبة.', {'rate': r});
+      },
+    ),
+    AgentTool(
+      name: 'set_receipt_footer',
+      label: 'تذييل الفاتورة',
+      permissions: const ['manage_users'],
+      needsConfirm: true,
+      description: 'يغيّر السطر اللي بيتكتب آخر الفاتورة. للمدير بس.',
+      params: const {'text': 'text'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('تغيير الإعدادات للمدير بس.');
+        final t = '${a['text'] ?? ''}'.trim();
+        await putSetting('footer_text', t);
+        return AgentResult(true, t.isEmpty ? 'مسحت تذييل الفاتورة.' : 'تذييل الفاتورة بقى: $t', {'text': t});
+      },
+    ),
+    AgentTool(
+      name: 'activity_today',
+      label: 'سجل الحركة',
+      permissions: const ['view_reports'],
+      description: 'آخر الحركات المسجلة النهاردة: مين عمل إيه.',
+      run: (_) async {
+        if (!Session.isManager) return AgentResult.fail('السجلات للمدير بس.');
+        final r = await Db.q('SELECT title, username FROM activity_logs WHERE business_date=? ORDER BY id DESC LIMIT 12', [bizDate()]);
+        if (r.isEmpty) return AgentResult(true, 'مفيش حركات مسجلة النهاردة.');
+        return AgentResult(true, 'آخر الحركات: ${r.map((e) => '${e['title']}${'${e['username'] ?? ''}'.isEmpty ? '' : ' (${e['username']})'}').join('، ')}.',
+            {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'sales_by_day',
+      label: 'مبيعات آخر أيام',
+      permissions: const ['view_sales', 'view_reports'],
+      description: 'مبيعات آخر ٧ أيام يوم بيوم.',
+      run: (_) async {
+        final r = await Db.q(
+            'SELECT business_date d, SUM(price*quantity) t FROM sales WHERE business_date>=? GROUP BY business_date ORDER BY business_date DESC',
+            [bizDate(DateTime.now().subtract(const Duration(days: 6)))]);
+        if (r.isEmpty) return AgentResult.fail('مفيش مبيعات في الأيام اللي فاتت.');
+        return AgentResult(true, 'آخر أيام: ${r.map((e) => '${e['d']} ${money(num0(e['t']))}').join('، ')}.', {'days': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'payment_split',
+      label: 'كاش وفيزا',
+      permissions: const ['view_sales', 'view_reports'],
+      description: 'مبيعات النهاردة كاش وكارت.',
+      run: (_) async {
+        final r = await Db.q(
+            "SELECT COALESCE(payment_method,'cash') m, SUM(price*quantity) t FROM sales WHERE business_date=? GROUP BY m", [bizDate()]);
+        if (r.isEmpty) return AgentResult.fail('مفيش مبيعات النهاردة.');
+        return AgentResult(true, 'النهاردة: ${r.map((e) => '${'${e['m']}' == 'cash' ? 'كاش' : e['m']} ${money(num0(e['t']))}').join('، ')}.',
+            {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'check_update',
+      label: 'فحص التحديث',
+      permissions: const ['view_pos'],
+      description: 'يفحص لو فيه إصدار أحدث من التطبيق. مش بينزّل ولا بيسطّب حاجة.',
+      run: (_) async {
+        if (Prefs.offline.value) return AgentResult.fail('الأوفلاين شغال، فحص التحديث محتاج نت.');
+        final r = await Updater.check();
+        if (r.error != null && r.update == null) return AgentResult.fail('${r.error}');
+        final u = r.update;
+        if (u == null) return AgentResult(true, 'التطبيق على آخر إصدار.');
+        return AgentResult(true, 'فيه تحديث ${u.tag}. التنزيل والتسطيب من إشعار التحديث أو زرار «تحديث الآن».',
+            {'tag': u.tag, 'build': u.build});
       },
     ),
   ];

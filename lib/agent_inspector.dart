@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 
 import 'agent_tools.dart';
+import 'assistant.dart' show tableNo;
+import 'core.dart';
 import 'extras.dart' show gold;
-import 'main.dart' show permLabels;
+import 'main.dart' show navKey, permLabels;
+import 'tables.dart' show TableDetail;
 
 /// «القهوجي فهم إيه» — the inspector for one turn: what he said, what was understood,
 /// every tool that ran with its timing and result, and the permission that allowed it.
@@ -28,6 +31,34 @@ class AgentInspectorSheet extends StatelessWidget {
         ),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
       );
+
+  /// Jumps from a step to the table it touched, so the inspector is not a dead end.
+  static Future<void> openTable(BuildContext c, AgentStep s) async {
+    final raw = '${s.args['table'] ?? ''}'.trim();
+    if (raw.isEmpty) return;
+    Map<String, Object?>? found;
+    final all = await Db.q('SELECT * FROM tables_config');
+    for (final x in all) {
+      if ('${x['id']}' == raw || '${x['name']}' == raw) {
+        found = x;
+        break;
+      }
+    }
+    final n = int.tryParse(raw);
+    if (found == null && n != null) {
+      for (final x in all) {
+        if (tableNo('${x['name']}') == n) {
+          found = x;
+          break;
+        }
+      }
+    }
+    if (found == null || !c.mounted) return;
+    final t = found;
+    Navigator.pop(c);
+    navKey.currentState?.push(MaterialPageRoute(
+        builder: (_) => TableDetail(tableId: '${t['id']}', name: '${t['name']}', isRental: t['type'] == 'rental')));
+  }
 
   Widget _label(String t) => Padding(
         padding: const EdgeInsets.only(bottom: 6),
@@ -92,10 +123,21 @@ class AgentInspectorSheet extends StatelessWidget {
                       ]),
                       const SizedBox(height: 2),
                       Text(s.result.say, style: const TextStyle(fontSize: 12, height: 1.45, color: Color(0xFFE8DCC2))),
-                      Text(
-                        'الصلاحية: ${permLabels[s.permission] ?? s.permission}${s.allowed ? ' ✓' : ' ✗'}',
-                        style: TextStyle(color: Colors.white.withOpacity(.45), fontSize: 10.5),
-                      ),
+                      Row(children: [
+                        Expanded(
+                          child: Text(
+                            'الصلاحية: ${permLabels[s.permission] ?? s.permission}${s.allowed ? ' ✓' : ' ✗'}',
+                            style: TextStyle(color: Colors.white.withOpacity(.45), fontSize: 10.5),
+                          ),
+                        ),
+                        if ('${s.args['table'] ?? ''}'.trim().isNotEmpty)
+                          TextButton(
+                            style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(horizontal: 6), minimumSize: const Size(0, 26)),
+                            onPressed: () => openTable(c, s),
+                            child: const Text('افتح الطاولة', style: TextStyle(fontSize: 11)),
+                          ),
+                      ]),
                     ]),
                   ),
               ]),

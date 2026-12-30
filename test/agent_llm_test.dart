@@ -99,6 +99,9 @@ void main() {
       'mark_prepared',
       'set_stock',
       'set_permission',
+      'set_shop_name',
+      'set_tax',
+      'set_receipt_footer',
     };
     for (final t in AgentTools.all) {
       expect(t.needsConfirm, mustAsk.contains(t.name), reason: 'needsConfirm wrong for ${t.name}');

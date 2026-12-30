@@ -131,6 +131,22 @@ class AgentChat {
   /// Last round failed because this key/model has no function calling (Gemma).
   bool debugNoTools = false;
 
+  /// Set when the per-minute cap stopped a call, so the screen can say why.
+  bool capped = false;
+
+  /// At most 20 model calls a minute: a stuck loop or a child tapping send cannot burn
+  /// the key's free tier. Past that the app answers with its own local rules.
+  static final List<DateTime> _calls = [];
+  static const int capPerMinute = 20;
+
+  static bool takeCall() {
+    final now = DateTime.now();
+    _calls.removeWhere((t) => now.difference(t).inSeconds > 60);
+    if (_calls.length >= capPerMinute) return false;
+    _calls.add(now);
+    return true;
+  }
+
   /// Sends [text] (plus any audio parts) and streams the answer back through [onText].
   /// Returns null when the AI is off, offline, or the model/key cannot do this: the
   /// caller then keeps its own local rules.
@@ -140,6 +156,11 @@ class AgentChat {
     // A new sentence while a card is still open means the user moved on: the card's
     // action is recorded as cancelled so the model's history stays honest.
     if (pending != null) cancel();
+    if (!takeCall()) {
+      capped = true;
+      return null;
+    }
+    capped = false;
     final id = await _model(cfg);
     if (id == null) return null;
     contents.add({
@@ -160,6 +181,10 @@ class AgentChat {
     pending = null;
     final step = await AgentTools.call(p.tool, p.args);
     steps.add(step);
+    if (!takeCall()) {
+      capped = true;
+      return LlmTurn(step.result.say, List.of(steps));
+    }
     final cfg = await AiConfig.load();
     final id = modelId;
     // The tool already ran: if the model is gone (net dropped, offline switched on)
