@@ -15,8 +15,15 @@ void main() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
     final dir = Directory.systemTemp.createTempSync();
-    File('${dir.path}/cafe.db').writeAsBytesSync(File('assets/cafe.db').readAsBytesSync());
-    Db.d = await databaseFactoryFfi.openDatabase('${dir.path}/cafe.db');
+    // The public build ships no seed database, so the schema is built here and a few
+    // rows are added: the test must not depend on assets/cafe.db having content.
+    final path = '${dir.path}/cafe.db';
+    await Db.createEmptyFromSchema(path, File('assets/schema.sql').readAsStringSync());
+    await Db.openAt(path, freshSeed: true);
+    for (var i = 0; i < 5; i++) {
+      await Db.insert('items', {'id': 'it$i', 'name': 'Item $i', 'price': i});
+    }
+    await Db.d.rawDelete('DELETE FROM sync_queue');
     await Db.d.execute('DROP TABLE IF EXISTS sync_queue');
     await Db.d.execute('CREATE TABLE sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, row_id TEXT, op TEXT, created_at TEXT, done INTEGER DEFAULT 0)');
     final items = (await Db.q('SELECT COUNT(*) n FROM items')).first['n'] as int;
