@@ -23,17 +23,27 @@ class LlmTurn {
   final String text;
   final List<AgentStep> steps;
   final AgentProposal? proposal;
-  LlmTurn(this.text, this.steps, [this.proposal]);
+
+  /// Set only when the answer came from the model he did not pick, so the chat can say
+  /// so in one line. Null when the chosen model answered.
+  final String? answeredBy;
+  LlmTurn(this.text, this.steps, [this.proposal, this.answeredBy]);
 }
 
-class _Round {
+/// One streamed round of the model: the text so far, the tool calls it asked for, and the
+/// exact model turn to echo back with the tool results.
+class AgentRound {
   final bool ok;
   final String text;
   final List<Map<String, dynamic>> calls;
   final List<Map<String, dynamic>> modelParts;
-  _Round({this.ok = true, this.text = '', this.calls = const [], this.modelParts = const []});
-  static _Round fail() => _Round(ok: false);
+  AgentRound({this.ok = true, this.text = '', this.calls = const [], this.modelParts = const []});
+  static AgentRound fail() => AgentRound(ok: false);
 }
+
+/// Sends one round and streams the text. Injectable so the failover can be tested
+/// without a network.
+typedef AgentStreamer = Future<AgentRound> Function(String key, String modelId, void Function(String soFar)? onText);
 
 /// What the model sees about the app and about the person using it.
 String agentSystemPrompt(String userName, List<String> perms) => '''
@@ -118,18 +128,35 @@ Map<String, dynamic> mergeArgs(Map a, Map b) {
   return out;
 }
 
+/// True when Google refused because the day's quota is gone, not because the key is bad.
+bool isQuotaFailure(String why) {
+  final w = why.toLowerCase();
+  return w.contains('429') ||
+      w.contains('resource_exhausted') ||
+      w.contains('resource exhausted') ||
+      w.contains('quota') ||
+      w.contains('rate limit');
+}
+
 /// One chat with the model: it keeps the conversation so "ضيف عليها كمان" lands on the
-/// same table, and it owns the tool loop.
+/// same table, owns the tool loop, and fails over to the other model when the chosen one
+/// is down or out of quota.
 class AgentChat {
-  AgentChat({this.maxRounds = 4});
+  AgentChat({this.maxRounds = 4, AgentStreamer? streamer}) : _custom = streamer;
+
   final int maxRounds;
+  final AgentStreamer? _custom;
+
+  Future<AgentRound> _send(String key, String id, void Function(String soFar)? onText) =>
+      (_custom ?? _httpStream)(key, id, onText);
   final List<Map<String, dynamic>> contents = [];
   final List<AgentStep> steps = [];
   AgentProposal? pending;
   List<Map<String, dynamic>> _pendingModel = const [];
-  String? modelId;
-  /// Last round failed because this key/model has no function calling (Gemma).
-  bool debugNoTools = false;
+  final Map<String, String> _modelIds = {};
+
+  /// The model that is actually answering this conversation.
+  String activeFamily = '';
 
   /// Set when the per-minute cap stopped a call, so the screen can say why.
   bool capped = false;
@@ -150,9 +177,22 @@ class AgentChat {
     return true;
   }
 
+  static String labelOf(String family) => family == 'gemma4' ? 'Gemma 4' : 'Gemini Flash';
+
+  static String otherFamily(String f) => f == 'gemma4' ? 'gemini_flash' : 'gemma4';
+
+  /// A model that failed is left alone for a while: until the next UTC day when the quota
+  /// is gone, a few minutes for a transient error.
+  static bool resting(AiConfig cfg, String family) {
+    final until = '${cfg.statusFor(family)['rest_until'] ?? ''}';
+    if (until.isEmpty) return false;
+    final t = DateTime.tryParse(until);
+    return t != null && t.isAfter(DateTime.now().toUtc());
+  }
+
   /// Sends [text] (plus any audio parts) and streams the answer back through [onText].
-  /// Returns null when the AI is off, offline, or the model/key cannot do this: the
-  /// caller then keeps its own local rules.
+  /// Returns null when the AI is off, offline, capped, or every model failed: the caller
+  /// then keeps its own local rules.
   Future<LlmTurn?> ask(String text, {List<Map<String, Object?>> parts = const [], void Function(String soFar)? onText}) async {
     final cfg = await AiConfig.load();
     if (!cfg.ready || Prefs.offline.value) return null;
@@ -164,11 +204,7 @@ class AgentChat {
       return null;
     }
     capped = false;
-    final id = await _model(cfg);
-    if (id == null) {
-      lastError = 'مفيش موديل متاح على المفتاح ده. جرّب Gemma 4 من إعدادات القهوجي.';
-      return null;
-    }
+    lastError = null;
     contents.add({
       'role': 'user',
       'parts': [
@@ -176,7 +212,7 @@ class AgentChat {
         ...parts,
       ],
     });
-    return _loop(cfg, id, onText);
+    return _try(cfg, onText);
   }
 
   /// The user pressed تأكيد: run the tool the model proposed, tell the model the result,
@@ -192,10 +228,9 @@ class AgentChat {
       return LlmTurn(step.result.say, List.of(steps));
     }
     final cfg = await AiConfig.load();
-    final id = modelId;
     // The tool already ran: if the model is gone (net dropped, offline switched on)
     // the app still says what happened, in the tool's own words.
-    if (id == null || !cfg.ready) return LlmTurn(step.result.say, List.of(steps));
+    if (!cfg.ready) return LlmTurn(step.result.say, List.of(steps));
     contents.add({'role': 'model', 'parts': _pendingModel});
     contents.add({
       'role': 'user',
@@ -209,7 +244,8 @@ class AgentChat {
       ]
     });
     _pendingModel = const [];
-    return _loop(cfg, id, onText);
+    final turn = await _try(cfg, onText, prefer: activeFamily.isEmpty ? null : activeFamily);
+    return turn ?? LlmTurn(step.result.say, List.of(steps));
   }
 
   /// The user said لا: the proposal is dropped and the model is told, so the next turn
@@ -238,30 +274,88 @@ class AgentChat {
     steps.clear();
     pending = null;
     _pendingModel = const [];
+    _modelIds.clear();
+    activeFamily = '';
   }
 
-  Future<String?> _model(AiConfig cfg) async {
-    if (modelId != null && modelId!.isNotEmpty) return modelId;
-    var id = cfg.resolved.trim();
+  /// The chosen model first, then the other one. A resting model is skipped so a sentence
+  /// never waits on a model known to be down.
+  Future<LlmTurn?> _try(AiConfig cfg, void Function(String soFar)? onText, {String? prefer}) async {
+    final chosen = prefer ?? cfg.family;
+    final order = <String>[chosen, otherFamily(chosen)];
+    String? firstError;
+    for (final fam in order) {
+      if (cfg.keyFor(fam).trim().isEmpty) continue;
+      if (resting(cfg, fam)) continue;
+      final id = await _modelFor(cfg, fam);
+      if (id == null) {
+        firstError ??= 'مفيش موديل متاح على مفتاح ${labelOf(fam)}.';
+        continue;
+      }
+      var spoke = false;
+      final turn = await _loop(cfg, fam, id, (soFar) {
+        spoke = true;
+        onText?.call(soFar);
+      });
+      if (turn != null) {
+        activeFamily = fam;
+        return fam == chosen ? turn : LlmTurn(turn.text, turn.steps, turn.proposal, labelOf(fam));
+      }
+      // The model failed. If it had already started writing, the sentence is half on
+      // screen and a second model would talk over it: stop here and say why.
+      await markFailed(cfg, fam, lastError ?? 'فشل الاتصال');
+      firstError ??= lastError;
+      if (spoke) break;
+    }
+    lastError = firstError ?? lastError;
+    return null;
+  }
+
+  /// Records the failure on that model only: the reason and how long it sits out.
+  Future<void> markFailed(AiConfig cfg, String family, String why) async {
+    final now = DateTime.now().toUtc();
+    final quota = isQuotaFailure(why);
+    final until = quota
+        ? DateTime.utc(now.year, now.month, now.day).add(const Duration(days: 1))
+        : now.add(const Duration(minutes: 5));
+    try {
+      await cfg.saveSection(family, model: '', status: {
+        'ok': false,
+        'model': '',
+        'at': '${two(now.toLocal().day)}/${two(now.toLocal().month)} ${two(now.toLocal().hour)}:${two(now.toLocal().minute)}',
+        'msg': why,
+        'reason': quota ? 'quota' : 'error',
+        'rest_until': until.toIso8601String(),
+      });
+    } catch (_) {}
+  }
+
+  Future<String?> _modelFor(AiConfig cfg, String family) async {
+    final cached = _modelIds[family];
+    if (cached != null && cached.isNotEmpty) return cached;
+    var id = cfg.resolvedFor(family);
     if (id.isEmpty) {
-      id = await resolveModel(cfg.key, cfg.family) ?? '';
+      id = await resolveModel(cfg.keyFor(family), family) ?? '';
       if (id.isEmpty) return null;
-      cfg.resolved = id;
       try {
-        await cfg.save();
+        await cfg.saveSection(family, model: id);
       } catch (_) {}
     }
-    modelId = id;
+    _modelIds[family] = id;
     return id;
   }
 
-  Future<LlmTurn?> _loop(AiConfig cfg, String id, void Function(String)? onText) async {
+  Future<LlmTurn?> _loop(AiConfig cfg, String family, String id, void Function(String)? onText) async {
     var round = 0;
     var said = '';
+    final key = cfg.keyFor(family);
     while (round < maxRounds) {
       round++;
-      final r = await _stream(cfg, id, onText);
-      if (!r.ok) return null;
+      final r = await _send(key, id, onText);
+      if (!r.ok) {
+        if (_isModelGone(lastError)) _modelIds.remove(family);
+        return null;
+      }
       if (r.text.isNotEmpty) said = r.text;
       if (r.calls.isEmpty) return LlmTurn(said.trim(), List.of(steps));
       // A tool that changes data waits for the user, always.
@@ -299,6 +393,11 @@ class AgentChat {
     return LlmTurn(said.trim(), List.of(steps));
   }
 
+  static bool _isModelGone(String? why) {
+    final w = (why ?? '').toLowerCase();
+    return w.contains('not found') || w.contains('not supported') || w.contains('404');
+  }
+
   String _describeCall(AgentTool t, Map<String, dynamic> args) {
     final bits = <String>[];
     for (final e in args.entries) {
@@ -313,13 +412,24 @@ class AgentChat {
     return '${t.label}: ${bits.join(' · ')}';
   }
 
-  Future<_Round> _stream(AiConfig cfg, String id, void Function(String)? onText) async {
+  List<String> _perms() {
+    final out = <String>[];
+    for (final t in AgentTools.all) {
+      for (final p in t.permissions) {
+        if (can(p) && !out.contains(p)) out.add(p);
+      }
+    }
+    return out;
+  }
+
+  /// The HTTP round: SSE streaming so the words land as the model writes them.
+  Future<AgentRound> _httpStream(String key, String id, void Function(String soFar)? onText) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final uri = Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:streamGenerateContent?alt=sse');
       final req = await client.postUrl(uri);
       req.headers
-        ..set('x-goog-api-key', cfg.key.trim())
+        ..set('x-goog-api-key', key.trim())
         ..set('content-type', 'application/json');
       req.add(utf8.encode(jsonEncode({
         'systemInstruction': {
@@ -336,22 +446,8 @@ class AgentChat {
       final res = await req.close().timeout(const Duration(seconds: 45));
       if (res.statusCode >= 300) {
         final body = await res.transform(utf8.decoder).join().catchError((_) => '');
-        // The reason Google gave, kept verbatim for the screen.
         lastError = googleError(body, res.statusCode);
-        // A model id saved by an older build may no longer exist on this key: forget it
-        // so the next turn resolves a fresh one instead of failing forever.
-        if (res.statusCode == 404 || body.contains('not found') || body.contains('not supported')) {
-          modelId = null;
-          try {
-            final fresh = await AiConfig.load();
-            fresh.resolved = '';
-            await fresh.save();
-          } catch (_) {}
-        }
-        // Gemma and some keys have no function calling: the caller falls back to the
-        // app's own rules, so nothing breaks, it just answers the old way.
-        debugNoTools = res.statusCode == 400 && (body.contains('tool') || body.contains('function'));
-        return _Round.fail();
+        return AgentRound.fail();
       }
       final text = StringBuffer();
       final calls = <Map<String, dynamic>>[];
@@ -399,11 +495,11 @@ class AgentChat {
       var rest = '';
       await for (final chunk in res.transform(utf8.decoder)) {
         rest += chunk;
-        var at = rest.indexOf('\n');
+        var at = rest.indexOf('\\n');
         while (at >= 0) {
           handle(rest.substring(0, at).trimRight());
           rest = rest.substring(at + 1);
-          at = rest.indexOf('\n');
+          at = rest.indexOf('\\n');
         }
       }
       if (rest.trim().isNotEmpty) handle(rest.trimRight());
@@ -414,21 +510,13 @@ class AgentChat {
             'functionCall': {'name': c['name'], 'args': c['args']}
           },
       ];
-      return _Round(text: text.toString(), calls: calls, modelParts: modelParts);
+      return AgentRound(text: text.toString(), calls: calls, modelParts: modelParts);
     } catch (_) {
-      return _Round.fail();
+      lastError = 'مش قادر أوصل بجوجل. اتأكد من النت.';
+      return AgentRound.fail();
     } finally {
       client.close();
     }
   }
 
-  List<String> _perms() {
-    final out = <String>[];
-    for (final t in AgentTools.all) {
-      for (final p in t.permissions) {
-        if (can(p) && !out.contains(p)) out.add(p);
-      }
-    }
-    return out;
-  }
 }

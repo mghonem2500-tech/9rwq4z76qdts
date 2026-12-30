@@ -1043,6 +1043,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
   /// Puts a model turn in the chat: the sentence, the tools it ran, and the card that
   /// asks for a yes before anything changes.
   void _showTurn(String t, LlmTurn turn, {bool streamed = false, int idx = -1}) {
+    if (turn.answeredBy != null) {
+      add(_Msg('رد عليك بـ ${turn.answeredBy} لأن الموديل اللي اخترته مش شغال دلوقتي.', false));
+    }
     final rec = lastTurn ?? AgentTurn(t, 'القهوجي');
     for (final s in turn.steps) {
       if (!rec.steps.contains(s)) rec.steps.add(s);
@@ -1175,15 +1178,18 @@ class _AssistantSheetState extends State<AssistantSheet> {
             return say('القهوجي مشغول شوية من كتر الطلبات، جرّب تاني بعد دقيقة.', keys: ['not_understood']);
           }
           if (chat.lastError != null) {
+            // Both models failed: show Google's own words, then carry on with the local
+            // rules so the sentence is still handled by what the app knows by heart.
             final why = chat.lastError!;
             chat.lastError = null;
-            return say('جوجل مردتش على الطلب: $why', keys: ['not_understood']);
-          }
-          // 4) ask the AI, and remember the answer so the next time is local
-          final ai = await aiCommand(t);
-          if (ai != null) {
-            cmd = ai;
-            via = 'ai';
+            add(_Msg('جوجل مردتش على الطلب: $why', false));
+          } else {
+            // 4) ask the AI, and remember the answer so the next time is local
+            final ai = await aiCommand(t);
+            if (ai != null) {
+              cmd = ai;
+              via = 'ai';
+            }
           }
         }
       }

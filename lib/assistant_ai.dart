@@ -169,8 +169,33 @@ class AiConfig {
 
   // The API key is a secret and must never reach the server: it lives in app_kv,
   // which is local to this phone. `settings` syncs, so the key never goes there.
-  static const keyKv = 'ai_key';
+  static const keyKv = 'ai_key'; // the shared key, used by a section with no key of its own
   static const modelKv = 'ai_model_id';
+  static const families = ['gemma4', 'gemini_flash'];
+
+  /// Each model keeps its own key, its own resolved id and its own last test result, so
+  /// one broken model can never make the other look broken.
+  final Map<String, String> sectionKeys = {};
+  final Map<String, String> sectionModels = {};
+  final Map<String, Map<String, Object?>> sectionStatus = {};
+
+  static String keyKvFor(String f) => f == 'gemma4' ? 'ai_key_gemma' : 'ai_key_flash';
+  static String modelKvFor(String f) => f == 'gemma4' ? 'ai_model_gemma' : 'ai_model_flash';
+  static String statusKvFor(String f) => f == 'gemma4' ? 'ai_status_gemma' : 'ai_status_flash';
+
+  /// The key this model actually uses: its own if he typed one, else the shared key.
+  String keyFor(String f) {
+    final own = (sectionKeys[f] ?? '').trim();
+    return own.isNotEmpty ? own : key.trim();
+  }
+
+  String resolvedFor(String f) {
+    final own = (sectionModels[f] ?? '').trim();
+    if (own.isNotEmpty) return own;
+    return f == family ? resolved.trim() : '';
+  }
+
+  Map<String, Object?> statusFor(String f) => sectionStatus[f] ?? const {};
 
   static Future<AiConfig> load() async {
     final c = AiConfig();
@@ -187,6 +212,17 @@ class AiConfig {
         await Db.setKv(keyKv, legacy);
       }
     }
+    for (final f in families) {
+      c.sectionKeys[f] = await Db.kv(keyKvFor(f)) ?? '';
+      c.sectionModels[f] = await Db.kv(modelKvFor(f)) ?? '';
+      try {
+        final raw = await Db.kv(statusKvFor(f)) ?? '';
+        if (raw.trim().isNotEmpty) {
+          final j = jsonDecode(raw);
+          if (j is Map) c.sectionStatus[f] = j.cast<String, Object?>();
+        }
+      } catch (_) {}
+    }
     if (c.resolved.trim().isEmpty) {
       final legacy = '${(await Db.one('SELECT value FROM settings WHERE `key`=?', [modelKv]))?['value'] ?? ''}'.trim();
       if (legacy.isNotEmpty) {
@@ -194,7 +230,31 @@ class AiConfig {
         await Db.setKv(modelKv, legacy);
       }
     }
+    if (c.resolved.trim().isNotEmpty && (c.sectionModels[c.family] ?? '').isEmpty) {
+      c.sectionModels[c.family] = c.resolved; // the id found before sections existed
+    }
     return c;
+  }
+
+  /// Saves one model's own key / id / status. Never touches the other section.
+  Future<void> saveSection(String f, {String? key, String? model, Map<String, Object?>? status}) async {
+    if (key != null) {
+      sectionKeys[f] = key.trim();
+      await Db.setKv(keyKvFor(f), key.trim());
+    }
+    if (model != null) {
+      sectionModels[f] = model.trim();
+      await Db.setKv(modelKvFor(f), model.trim());
+      if (f == family) {
+        resolved = model.trim();
+        await Db.setKv(modelKv, model.trim());
+      }
+    }
+    if (status != null) {
+      sectionStatus[f] = status;
+      await Db.setKv(statusKvFor(f), jsonEncode(status));
+    }
+    if (f == family) await save();
   }
 
   Future<void> save() async {
@@ -226,7 +286,7 @@ class AiConfig {
   }
 
   // In offline mode القهوجي keeps working on its local rules only: no network calls.
-  bool get ready => on && key.trim().isNotEmpty && !Prefs.offline.value;
+  bool get ready => on && keyFor(family).isNotEmpty && !Prefs.offline.value;
   String get familyLabel => family == 'gemma4' ? 'Gemma 4' : 'Gemini Flash';
 }
 
@@ -477,9 +537,9 @@ bool inScope(String raw, List<String> items, List<String> tables) {
 Future<Map<String, dynamic>?> aiInterpret(String text, List<String> items, List<String> tables) async {
   final cfg = await AiConfig.load();
   if (!cfg.ready) return null;
-  var id = cfg.resolved;
+  var id = cfg.resolvedFor(cfg.family);
   if (id.isEmpty) {
-    id = await resolveModel(cfg.key, cfg.family) ?? '';
+    id = await resolveModel(cfg.keyFor(cfg.family), cfg.family) ?? '';
     if (id.isEmpty) return null;
     cfg.resolved = id;
     await cfg.save();
@@ -498,7 +558,7 @@ Future<Map<String, dynamic>?> aiInterpret(String text, List<String> items, List<
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
     final r = await client.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
-    r.headers..set('x-goog-api-key', cfg.key.trim())..set('content-type', 'application/json');
+    r.headers..set('x-goog-api-key', cfg.keyFor(cfg.family).trim())..set('content-type', 'application/json');
     r.add(utf8.encode(jsonEncode({
       'systemInstruction': {
         'parts': [
@@ -600,6 +660,13 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   bool loaded = false, hide = true, testing = false, testOk = false, saving = false;
   String testMsg = '';
   String savedKey = ''; // what is actually stored, so the test never lies about which key it used
+  final gemmaKey = TextEditingController();
+  final flashKey = TextEditingController();
+  final Map<String, bool> secTesting = {};
+  final Map<String, bool> secOk = {};
+  final Map<String, String> secMsg = {};
+
+  TextEditingController ctrlFor(String f) => f == 'gemma4' ? gemmaKey : flashKey;
   int learned = 0, learnPct = 0;
 
   @override
@@ -612,6 +679,13 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     cfg = await AiConfig.load();
     key.text = cfg.key;
     savedKey = cfg.key.trim();
+    gemmaKey.text = cfg.sectionKeys['gemma4'] ?? '';
+    flashKey.text = cfg.sectionKeys['gemini_flash'] ?? '';
+    for (final f in AiConfig.families) {
+      final st = cfg.statusFor(f);
+      secOk[f] = st['ok'] == true;
+      secMsg[f] = '${st['msg'] ?? ''}';
+    }
     aliases = await loadAliases();
     final st = await learningStats();
     learned = st['phrases'] ?? 0;
@@ -679,40 +753,180 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     toast(context, cfg.key.isEmpty ? 'المفتاح فاضي' : 'اتحفظ المفتاح', ok: cfg.key.isNotEmpty);
   }
 
-  /// Tests the SAVED key against the chosen model, and says plainly when the box holds
-  /// something that has not been saved yet.
-  Future<void> checkConnection() async {
-    final typed = key.text.trim();
+  static String stamp(DateTime t) =>
+      '${two(t.day)}/${two(t.month)} ${two(t.hour)}:${two(t.minute)}';
+
+  String sectionTitle(String f) => f == 'gemma4' ? 'Gemma 4' : 'Gemini Flash';
+
+  String sectionState(String f) {
+    final st = cfg.statusFor(f);
+    if (st.isEmpty) return 'لسه متجربش';
+    final ok = st['ok'] == true;
+    final model = '${st['model'] ?? ''}';
+    final at = '${st['at'] ?? ''}';
+    final bits = <String>[
+      ok ? 'شغال' : 'مش شغال',
+      if (model.isNotEmpty) model,
+      if (at.isNotEmpty) 'آخر فحص $at',
+    ];
+    return bits.join(' · ');
+  }
+
+  Widget msgBox(bool ok, String msg) => Container(
+        margin: const EdgeInsets.only(top: 8),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: ok ? const Color(0xFF14361F) : const Color(0xFF3A1A17),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: ok ? const Color(0xFF7BD88F) : const Color(0xFFE07A70)),
+        ),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(ok ? Icons.check_circle : Icons.error_outline,
+              color: ok ? const Color(0xFF7BD88F) : const Color(0xFFE07A70), size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(msg,
+                  style: TextStyle(
+                      fontSize: 12,
+                      height: 1.45,
+                      color: ok ? const Color(0xFF9BE8AC) : const Color(0xFFF0A79E)))),
+        ]),
+      );
+
+  Widget _modelSection(String fam, String title, IconData icon) {
+    final st = cfg.statusFor(fam);
+    final hasStatus = st.isNotEmpty;
+    final ok = st['ok'] == true;
+    final live = cfg.family == fam;
+    final chip = !hasStatus
+        ? const Color(0xFF6B6B6B)
+        : (ok ? const Color(0xFF2E7D46) : const Color(0xFF9B3A32));
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: .03),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: live ? const Color(0x99D4AF37) : const Color(0x33FFFFFF)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(icon, size: 16, color: gold),
+          const SizedBox(width: 6),
+          Text(title, style: const TextStyle(color: gold, fontWeight: FontWeight.bold, fontSize: 13.5)),
+          const SizedBox(width: 6),
+          if (live)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(color: const Color(0x33D4AF37), borderRadius: BorderRadius.circular(20)),
+              child: const Text('المستخدم دلوقتي', style: TextStyle(fontSize: 9.5, color: Color(0xFFD4AF37))),
+            ),
+          const Spacer(),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(color: chip, borderRadius: BorderRadius.circular(20)),
+            child: Text(hasStatus ? (ok ? 'شغال' : 'مش شغال') : 'لسه متجربش',
+                style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.bold)),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        Text(sectionState(fam), style: const TextStyle(color: Colors.white60, fontSize: 11)),
+        const SizedBox(height: 6),
+        TextField(
+          controller: ctrlFor(fam),
+          obscureText: hide,
+          textDirection: TextDirection.ltr,
+          decoration: InputDecoration(
+            labelText: 'مفتاح $title (فاضي = المفتاح المشترك)',
+            hintText: cfg.key.trim().isEmpty ? 'AIza...' : 'بيستخدم المفتاح المشترك',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: secTesting[fam] == true ? null : () => saveSectionKey(fam),
+              icon: const Icon(Icons.save_outlined, size: 16),
+              label: const FittedBox(fit: BoxFit.scaleDown, child: Text('حفظ')),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: secTesting[fam] == true ? null : () => testSection(fam),
+              icon: secTesting[fam] == true
+                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.wifi_tethering, size: 16),
+              label: FittedBox(fit: BoxFit.scaleDown, child: Text(secTesting[fam] == true ? 'بيفحص...' : 'فحص الاتصال')),
+            ),
+          ),
+        ]),
+        if ((secMsg[fam] ?? '').isNotEmpty) msgBox(secOk[fam] == true, secMsg[fam]!),
+      ]),
+    );
+  }
+
+  /// Saves this model's own key. Never reads or writes the other model's key, and never
+  /// waits for a test.
+  Future<void> saveSectionKey(String fam) async {
+    final typed = ctrlFor(fam).text.trim();
+    setState(() => secMsg[fam] = '');
+    await cfg.saveSection(fam, key: typed);
+    if (!mounted) return;
+    final effective = cfg.keyFor(fam);
+    setState(() {
+      secOk[fam] = effective.isNotEmpty;
+      secMsg[fam] = effective.isEmpty
+          ? 'مفيش مفتاح للقسم ده ولا مفتاح مشترك. حط مفتاح هنا أو فوق في المشترك.'
+          : typed.isEmpty
+              ? 'اتحفظ: القسم ده بيستخدم المفتاح المشترك (${maskKey(cfg.key)}). اضغط «فحص الاتصال» عشان نتأكد.'
+              : 'اتحفظ مفتاح ${sectionTitle(fam)} (${maskKey(typed)}). اضغط «فحص الاتصال» عشان نتأكد إنه شغال.';
+    });
+    toast(context, 'اتحفظ', ok: effective.isNotEmpty);
+  }
+
+  /// Tests this model only, and keeps the result on the section (survives leaving the
+  /// screen), so he can see which of the two is the broken one.
+  Future<void> testSection(String fam) async {
+    final typed = ctrlFor(fam).text.trim();
     final fresh = await AiConfig.load();
-    final saved = fresh.key.trim();
-    if (saved.isEmpty) {
+    final effective = fresh.keyFor(fam);
+    if (effective.isEmpty) {
       setState(() {
-        testOk = false;
-        testMsg = 'مفيش مفتاح محفوظ. اكتب المفتاح واضغط «حفظ المفتاح» الأول، وبعدها افحص.';
+        secOk[fam] = false;
+        secMsg[fam] = 'مفيش مفتاح محفوظ للقسم ده ولا مشترك. احفظ مفتاح الأول.';
       });
       return;
     }
-    final unsaved = typed.isNotEmpty && typed != saved;
-    final note = unsaved ? 'بفحص المفتاح المحفوظ (${maskKey(saved)}) — اللي في الخانة لسه متحفظش.\n' : '';
+    final own = (fresh.sectionKeys[fam] ?? '').trim();
+    final unsaved = typed.isNotEmpty && typed != own;
+    final note = unsaved ? 'بفحص المفتاح المحفوظ (${maskKey(own.isEmpty ? effective : own)}) — اللي في الخانة لسه متحفظش.\n' : '';
     setState(() {
-      testing = true;
-      testMsg = '';
+      secTesting[fam] = true;
+      secMsg[fam] = '';
     });
-    final (ok, msg) = await testAiConnection(saved, cfg.family);
-    final id = ok ? await resolveModel(saved, cfg.family) : null;
-    if (id != null) cfg.resolved = id;
-    if (ok) cfg.on = true;
-    await cfg.save();
+    final (ok, msg) = await testAiConnection(effective, fam);
+    String? id;
+    if (ok) id = await resolveModel(effective, fam);
+    final at = stamp(DateTime.now());
+    await cfg.saveSection(fam,
+        model: id,
+        status: {
+          'ok': ok,
+          'model': id ?? '',
+          'at': at,
+          'msg': ok ? 'اتوصلنا بـ ${id ?? ''}' : msg,
+        });
     if (!mounted) return;
     setState(() {
-      testing = false;
-      testOk = ok;
-      testMsg = note +
+      secTesting[fam] = false;
+      secOk[fam] = ok;
+      secMsg[fam] = note +
           (ok
-              ? 'تمام! المفتاح شغال مع ${cfg.familyLabel}.\nالموديل اللي وصل له: ${cfg.resolved}\nالقهوجي شغال بيه دلوقتي.'
+              ? 'تمام! ${sectionTitle(fam)} شغال.\nالموديل: ${id ?? cfg.resolvedFor(fam)}\nآخر فحص: $at'
               : msg);
     });
-    toast(context, ok ? 'تمام! الاتصال نجح' : 'الاتصال فشل', ok: ok);
+    toast(context, ok ? '${sectionTitle(fam)}: الاتصال نجح' : '${sectionTitle(fam)}: الاتصال فشل', ok: ok);
   }
 
   @override
@@ -754,10 +968,32 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('تشغيل الـ AI'),
-          subtitle: Text(cfg.ready ? 'متوصل: ${cfg.familyLabel}${cfg.resolved.isEmpty ? '' : ' (${cfg.resolved})'}' : 'محتاج مفتاح الأول'),
+          subtitle: Text(cfg.ready
+              ? 'شغال دلوقتي بـ ${cfg.familyLabel}${cfg.resolvedFor(cfg.family).isEmpty ? '' : ' (${cfg.resolvedFor(cfg.family)})'}'
+              : 'محتاج مفتاح محفوظ للموديل المختار'),
           value: cfg.on,
-          onChanged: (v) => setState(() => cfg.on = v)),
+          onChanged: (v) async {
+            setState(() => cfg.on = v);
+            await cfg.save();
+          }),
       const SizedBox(height: 6),
+      Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: const Color(0x22D4AF37),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: const Color(0x66D4AF37)),
+        ),
+        child: Row(children: [
+          const Icon(Icons.play_circle_outline, size: 18, color: gold),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(
+                  'القهوجي بيستخدم دلوقتي: ${cfg.familyLabel}${cfg.resolvedFor(cfg.family).isEmpty ? ' (لسه مفيش موديل متأكد منه)' : ' — ${cfg.resolvedFor(cfg.family)}'}',
+                  style: const TextStyle(fontSize: 12.5, height: 1.4, fontWeight: FontWeight.bold))),
+        ]),
+      ),
+      const SizedBox(height: 8),
       SegmentedButton<String>(
         segments: const [
           ButtonSegment(
@@ -770,10 +1006,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
               icon: Icon(Icons.auto_awesome, size: 16)),
         ],
         selected: {cfg.family},
-        onSelectionChanged: (s) async {
+        onSelectionChanged: (sel) async {
           setState(() {
-            cfg.family = s.first;
-            cfg.resolved = '';
+            cfg.family = sel.first;
             testMsg = '';
           });
           await putSetting('ai_family', cfg.family);
@@ -781,17 +1016,8 @@ class _AssistantSettingsState extends State<AssistantSettings> {
         },
       ),
       const SizedBox(height: 6),
-      Text('Gemma 4: ليمت يومي كبير جداً ومناسب للكافيه. Gemini Flash: فهم عربي أحسن شوية وليمت أقل. التطبيق بيختار أحدث نسخة Flash متاحة على مفتاحك.',
+      Text('Gemma 4: ليمت يومي كبير جداً ومناسب للكافيه. Gemini Flash: فهم عربي أحسن شوية وليمت أقل. القهوجي بيشتغل بواحد بس في المرة، واللي تختاره فوق هو اللي بيستخدمه.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
-      const SizedBox(height: 4),
-      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const Icon(Icons.info_outline, size: 15, color: gold),
-        const SizedBox(width: 5),
-        Expanded(
-            child: Text(
-                'الموديلين الاتنين شغالين على نفس مفتاح جوجل الواحد، فمفيش لينك ربط تاني ولا مفتاح تاني. بدّل من فوق والزرار والفحص بيشتغلوا على المختار.',
-                style: TextStyle(color: Color(0xFFD4AF37).withValues(alpha: .85), fontSize: 11.5, height: 1.4))),
-      ]),
       const SizedBox(height: 12),
       const Text('طريقة الربط في ٣ خطوات', style: TextStyle(color: gold, fontWeight: FontWeight.bold, fontSize: 14)),
       const SizedBox(height: 8),
@@ -800,93 +1026,75 @@ class _AssistantSettingsState extends State<AssistantSettings> {
         child: FilledButton.icon(
           onPressed: testing ? null : openConnectPage,
           icon: const Icon(Icons.open_in_new, size: 18),
-          label: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text('١. ربط جوجل - ${cfg.familyLabel} (افتح صفحة المفاتيح)')),
+          label: const FittedBox(fit: BoxFit.scaleDown, child: Text('١. ربط جوجل (افتح صفحة المفاتيح)')),
         ),
       ),
       const SizedBox(height: 4),
-      const Text('هيفتح لك صفحة مفاتيح جوجل في المتصفح. اعمل مفتاح جديد، انسخه، وارجع للتطبيق تاني.',
+      const Text('هيفتح لك صفحة مفاتيح جوجل في المتصفح. اعمل مفتاح، انسخه، وارجع للتطبيق تاني.',
           style: TextStyle(color: Colors.white60, fontSize: 11.5, height: 1.4)),
-      const SizedBox(height: 10),
-      TextField(
-        controller: key,
-        obscureText: hide,
-        textDirection: TextDirection.ltr,
-        decoration: InputDecoration(
-          labelText: '٢. مفتاح Google AI Studio',
-          hintText: 'AIza...',
-          helperText: 'الصق المفتاح هنا (زرار اللصق جنبه)',
-          helperMaxLines: 2,
-          suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
-            IconButton(
-                tooltip: 'لصق',
-                icon: const Icon(Icons.content_paste),
-                onPressed: testing ? null : pasteKey),
-            IconButton(
-                tooltip: 'إظهار',
-                icon: Icon(hide ? Icons.visibility : Icons.visibility_off),
-                onPressed: () => setState(() => hide = !hide)),
-          ]),
+      const SizedBox(height: 12),
+      Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: .03),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0x44D4AF37)),
         ),
-      ),
-      const SizedBox(height: 8),
-      Row(children: [
-        Expanded(
-          child: OutlinedButton.icon(
-            onPressed: testing ? null : pasteKey,
-            icon: const Icon(Icons.content_paste, size: 18),
-            label: const FittedBox(fit: BoxFit.scaleDown, child: Text('لصق المفتاح من الكليبورد')),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('المفتاح المشترك (اختياري)', style: TextStyle(color: gold, fontWeight: FontWeight.bold, fontSize: 13.5)),
+          const SizedBox(height: 2),
+          const Text('لو المفتاح واحد للحالتين، حطه هنا مرة واحدة. أي قسم فاضي بيستخدمه. لو حطيت مفتاح جوه قسم، هو اللي يغلب.',
+              style: TextStyle(color: Colors.white54, fontSize: 11, height: 1.4)),
+          const SizedBox(height: 6),
+          TextField(
+            controller: key,
+            obscureText: hide,
+            textDirection: TextDirection.ltr,
+            decoration: InputDecoration(
+              labelText: 'المفتاح المشترك',
+              hintText: 'AIza...',
+              isDense: true,
+              suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(tooltip: 'لصق', icon: const Icon(Icons.content_paste), onPressed: testing ? null : pasteKey),
+                IconButton(
+                    tooltip: 'إظهار',
+                    icon: Icon(hide ? Icons.visibility : Icons.visibility_off),
+                    onPressed: () => setState(() => hide = !hide)),
+              ]),
+            ),
           ),
-        ),
-      ]),
-      const SizedBox(height: 8),
-      Row(children: [
-        Expanded(
-          child: FilledButton.icon(
-            onPressed: saving || testing ? null : saveKey,
-            icon: saving
-                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.save_outlined, size: 18),
-            label: const FittedBox(fit: BoxFit.scaleDown, child: Text('حفظ المفتاح')),
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: OutlinedButton.icon(
-            onPressed: saving || testing ? null : checkConnection,
-            icon: testing
-                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.wifi_tethering, size: 18),
-            label: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(testing ? 'بيفحص ${cfg.familyLabel}...' : 'فحص الاتصال')),
-          ),
-        ),
-      ]),
-      const SizedBox(height: 8),
-      if (testMsg.isNotEmpty)
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: testOk ? const Color(0xFF14361F) : const Color(0xFF3A1A17),
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: testOk ? const Color(0xFF7BD88F) : const Color(0xFFE07A70)),
-          ),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Icon(testOk ? Icons.check_circle : Icons.error_outline,
-                color: testOk ? const Color(0xFF7BD88F) : const Color(0xFFE07A70), size: 20),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: saving || testing ? null : saveKey,
+                icon: saving
+                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.save_outlined, size: 18),
+                label: const FittedBox(fit: BoxFit.scaleDown, child: Text('حفظ المفتاح المشترك')),
+              ),
+            ),
             const SizedBox(width: 8),
             Expanded(
-                child: Text(testMsg,
-                    style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.45,
-                        color: testOk ? const Color(0xFF9BE8AC) : const Color(0xFFF0A79E)))),
+              child: OutlinedButton.icon(
+                onPressed: testing ? null : pasteKey,
+                icon: const Icon(Icons.content_paste, size: 18),
+                label: const FittedBox(fit: BoxFit.scaleDown, child: Text('لصق')),
+              ),
+            ),
           ]),
-        ),
+          if (testMsg.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            msgBox(testOk, testMsg),
+          ],
+        ]),
+      ),
+      const SizedBox(height: 12),
+      _modelSection('gemma4', 'Gemma 4', Icons.bolt),
+      const SizedBox(height: 10),
+      _modelSection('gemini_flash', 'Gemini Flash', Icons.auto_awesome),
       const SizedBox(height: 6),
-      const Text('«حفظ المفتاح» بيحفظ اللي كتبته والموديل المختار حتى لو المفتاح غلط، و«فحص الاتصال» بيجرب المفتاح المحفوظ بنداء حقيقي ويقولك رد جوجل بنصه واسم الموديل اللي وصل له. المفتاح بيتحفظ على الموبايل ده بس، ومش بيتزامن ومش جوه التطبيق.',
+      const Text('كل قسم بيتحفظ لوحده وبيتفحص لوحده: حفظ Gemma مش بيلمس Flash والعكس، وفشل واحد مبيخليش التاني يبان بايظ. المفتاح بيتحفظ على الموبايل ده بس، ومش بيتزامن ومش جوه التطبيق.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
       const SizedBox(height: 8),
       Row(children: [

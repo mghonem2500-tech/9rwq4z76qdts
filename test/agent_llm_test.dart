@@ -2,7 +2,8 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'package:cafe_cashier/agent_llm.dart';
 import 'package:cafe_cashier/agent_tools.dart';
-import 'package:cafe_cashier/assistant_ai.dart' show googleError, pickFlash, pickGemma;
+import 'package:cafe_cashier/assistant_ai.dart' show AiConfig, googleError, pickFlash, pickGemma;
+import 'package:cafe_cashier/pages3.dart' show putSetting;
 import 'package:cafe_cashier/core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -157,5 +158,68 @@ void main() {
     expect(msg.contains('HTTP 404'), isTrue);
     // a non-JSON body still gives something readable instead of an empty string
     expect(googleError('gateway timeout', 504).contains('gateway timeout'), isTrue);
+  });
+
+  test('a quota failure on the chosen model fails over and rests it', () async {
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('flash')) {
+        chat.lastError = 'You exceeded your current quota, please check your plan (HTTP 429)';
+        return AgentRound.fail();
+      }
+      onText?.call('تمام يا معلمي');
+      return AgentRound(text: 'تمام يا معلمي');
+    });
+    final turn = await chat.ask('افتح تربيزة');
+    expect(turn, isNotNull, reason: 'the other model must answer instead of failing');
+    expect(turn!.text, 'تمام يا معلمي');
+    expect(turn.answeredBy, 'Gemma 4');
+    final cfg = await AiConfig.load();
+    expect(AgentChat.resting(cfg, 'gemini_flash'), isTrue, reason: 'a quota failure rests until the next day');
+    expect('${cfg.statusFor('gemini_flash')['reason']}', 'quota');
+    expect(AgentChat.resting(cfg, 'gemma4'), isFalse, reason: 'the working model is not punished');
+  });
+
+  test('a model the key cannot reach fails over too', () async {
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.5-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('gemini-3.5-flash')) {
+        chat.lastError = 'models/gemini-3.5-flash is not found for API version v1beta (HTTP 404)';
+        return AgentRound.fail();
+      }
+      return AgentRound(text: 'ماشي');
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull);
+    expect(turn!.answeredBy, 'Gemma 4');
+    final cfg = await AiConfig.load();
+    expect('${cfg.statusFor('gemini_flash')['reason']}', 'error');
+  });
+
+  test('both models failing gives Google\'s words and no fake answer', () async {
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      chat.lastError = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+      return AgentRound.fail();
+    });
+    final turn = await chat.ask('افتح تربيزة');
+    expect(turn, null, reason: 'no answer is invented when every model fails');
+    expect('${chat.lastError}'.contains('API key not valid'), isTrue);
+    expect(isQuotaFailure('${chat.lastError}'), isFalse, reason: 'a bad key is not a quota problem');
   });
 }
