@@ -311,10 +311,21 @@ class AgentChat {
     return null;
   }
 
+  /// The HTTP status inside Google's message, when there is one.
+  static int? statusIn(String why) {
+    final m = RegExp(r'HTTP (\d{3})').firstMatch(why);
+    return m == null ? null : int.tryParse(m.group(1)!);
+  }
+
   /// Records the failure on that model only: the reason and how long it sits out.
+  /// A quota failure rests until the next UTC day, a server or network failure a few
+  /// minutes. A 4xx that is not a quota problem does not rest at all: a wrong key or a
+  /// model that is gone is fixed by him in a minute, and the app must not sit out.
   Future<void> markFailed(AiConfig cfg, String family, String why) async {
     final now = DateTime.now().toUtc();
     final quota = isQuotaFailure(why);
+    final code = statusIn(why);
+    final rest = quota || code == null || code >= 500;
     final until = quota
         ? DateTime.utc(now.year, now.month, now.day).add(const Duration(days: 1))
         : now.add(const Duration(minutes: 5));
@@ -325,7 +336,7 @@ class AgentChat {
         'at': '${two(now.toLocal().day)}/${two(now.toLocal().month)} ${two(now.toLocal().hour)}:${two(now.toLocal().minute)}',
         'msg': why,
         'reason': quota ? 'quota' : 'error',
-        'rest_until': until.toIso8601String(),
+        'rest_until': rest ? until.toIso8601String() : '',
       });
     } catch (_) {}
   }

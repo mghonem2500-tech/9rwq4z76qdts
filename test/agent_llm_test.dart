@@ -209,6 +209,8 @@ void main() {
     expect(turn!.answeredBy, 'Gemma 4');
     final cfg = await AiConfig.load();
     expect('${cfg.statusFor('gemini_flash')['reason']}', 'error');
+    expect(AgentChat.resting(cfg, 'gemini_flash'), isFalse,
+        reason: 'a 404 is fixed by re-resolving, not by sitting out');
   });
 
   test('both models failing gives Google\'s words and no fake answer', () async {
@@ -261,6 +263,8 @@ void main() {
   });
 
   test('a write the model asks for still waits for the card', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
     await putSetting('ai_enabled', '1');
     await putSetting('ai_family', 'gemma4');
     await Db.setKv('ai_key', 'test-key');
