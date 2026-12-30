@@ -1598,7 +1598,21 @@ class _AssistantSheetState extends State<AssistantSheet> {
                             padding: const EdgeInsets.only(top: 8),
                             child: Wrap(spacing: 8, children: [
                               for (final a in m.actions)
-                                a.$1 == 'تأكيد' ? FilledButton(onPressed: a.$2, child: Text(a.$1)) : OutlinedButton(onPressed: a.$2, child: Text(a.$1)),
+                                a.$1 == 'تأكيد'
+                                    ? FilledButton(
+                                        style: FilledButton.styleFrom(
+                                            backgroundColor: gold,
+                                            foregroundColor: const Color(0xFF241912),
+                                            padding: const EdgeInsets.symmetric(horizontal: 18)),
+                                        onPressed: a.$2,
+                                        child: Text(a.$1, style: const TextStyle(fontWeight: FontWeight.bold)))
+                                    : OutlinedButton(
+                                        style: OutlinedButton.styleFrom(
+                                            foregroundColor: gold,
+                                            side: const BorderSide(color: Color(0x88D4AF37)),
+                                            padding: const EdgeInsets.symmetric(horizontal: 14)),
+                                        onPressed: a.$2,
+                                        child: Text(a.$1)),
                             ]),
                           ),
                       ]),
@@ -1627,7 +1641,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
                         prefixIconConstraints: const BoxConstraints(minWidth: 30, minHeight: 30)),
                   )),
                   const SizedBox(width: 6),
-                  IconButton.filled(onPressed: send, icon: const Icon(Icons.send)),
+                  IconButton.filled(
+                      style: IconButton.styleFrom(backgroundColor: gold, foregroundColor: const Color(0xFF241912)),
+                      onPressed: send,
+                      icon: const Icon(Icons.send)),
                   const SizedBox(width: 4),
                   IconButton.filled(
                       style: IconButton.styleFrom(backgroundColor: listening ? Colors.redAccent : gold, foregroundColor: Colors.black),
