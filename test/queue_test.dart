@@ -23,6 +23,16 @@ void main() {
     for (var i = 0; i < 5; i++) {
       await Db.insert('items', {'id': 'it$i', 'name': 'Item $i', 'price': i});
     }
+    // a shift row, so the server's refusal below is exercised on a real table
+    await Db.insert('shifts', {
+      'shift_id': 'SH_Q1',
+      'cashier_name': 'test',
+      'start_time': ts(DateTime.now()),
+      'status': 'closed',
+      'start_cash': 0.0,
+      'shift_type': 'cashier',
+      'business_date': bizDate(),
+    }, idCol: 'shift_id');
     await Db.d.rawDelete('DELETE FROM sync_queue');
     await Db.d.execute('DROP TABLE IF EXISTS sync_queue');
     await Db.d.execute('CREATE TABLE sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, row_id TEXT, op TEXT, created_at TEXT, done INTEGER DEFAULT 0)');
