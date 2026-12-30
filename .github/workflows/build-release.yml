@@ -152,7 +152,7 @@ jobs:
               return sp.check_output(['adb',*args],timeout=timeout,stderr=sp.DEVNULL)
           def capture(name):
               with open('evidence/'+name+'.png','wb') as f: f.write(adb('exec-out','screencap','-p'))
-          stop=time.monotonic()+100
+          stop=time.monotonic()+200
           while time.monotonic()<stop:
               try:
                   adb('shell','rm','-f','/sdcard/cafe-update.xml')
