@@ -92,7 +92,7 @@ class _TreasuryPageState extends State<TreasuryPage> {
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<Map<String, dynamic>>(
         future: load(),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final d = snap.data!;
           final days = d['days'] as List<Map<String, dynamic>>;
           final ae = d['ae'] as List<Map<String, Object?>>;
@@ -253,7 +253,7 @@ class _SalesSummaryPageState extends State<SalesSummaryPage> {
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<Map<String, dynamic>>(
         future: load(),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final d = snap.data!;
           final sales = d['sales'] as List<Map<String, Object?>>;
           final ret = d['ret'] as List<Map<String, Object?>>;
@@ -346,7 +346,7 @@ class _PurchasesPageState extends State<PurchasesPage> {
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<List<List<Map<String, Object?>>>>(
         future: _load(),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final inv = snap.data![0], pay = snap.data![1], ret = snap.data![2], low = snap.data![3], sups = snap.data![4];
           final tot = inv.fold<double>(0, (a, e) => a + num0(e['total_amount']));
           final paid = inv.fold<double>(0, (a, e) => a + num0(e['paid_amount']));
@@ -449,7 +449,7 @@ class _PurchasesPageState extends State<PurchasesPage> {
       final raw = jsonDecode('${i['items_json'] ?? '[]'}');
       if (raw is List) lines = raw.whereType<Map>().map((e) => e.cast<String, Object?>()).toList();
     } catch (_) {}
-    showModalBottomSheet(
+    showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
       context: ctx,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF241912),
@@ -490,7 +490,7 @@ class _PurchasesPageState extends State<PurchasesPage> {
               if (img.isNotEmpty && File(img).existsSync()) ...[
                 const SizedBox(height: 10),
                 GestureDetector(
-                  onTap: () => showDialog(context: ctx, builder: (x) => Dialog(child: InteractiveViewer(child: Image.file(File(img))))),
+                  onTap: () => showDialog(animationStyle: AnimationStyle.noAnimation, context: ctx, builder: (x) => Dialog(child: InteractiveViewer(child: Image.file(File(img))))),
                   child: ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.file(File(img), height: 180, width: double.infinity, fit: BoxFit.cover)),
                 ),
               ],
@@ -563,7 +563,7 @@ Future<void> paySupplierInvoice(BuildContext ctx, Map<String, Object?> i) async 
 
 /// Every supplier we still owe, one under the other, each with a Pay button.
 void showRemainingSuppliers(BuildContext ctx) {
-  showModalBottomSheet(
+  showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     isScrollControlled: true,
     backgroundColor: const Color(0xFF241912),
@@ -583,7 +583,7 @@ void showRemainingSuppliers(BuildContext ctx) {
               future: Db.q('SELECT s.id, s.name, COALESCE((SELECT SUM(total_amount-paid_amount) FROM supplier_invoices i WHERE i.supplier_id=s.id),0) - COALESCE((SELECT SUM(total_amount) FROM purchase_returns r WHERE r.supplier_id=s.id),0) due FROM suppliers s ORDER BY due DESC, s.name'),
               builder: (x, snap) {
                 final rows = (snap.data ?? []).where((r) => num0(r['due']) > 0.5).toList();
-                if (!snap.hasData) return const Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator());
+                if (!snap.hasData) return const Padding(padding: EdgeInsets.all(20), child: StaticSpinner(size: 26));
                 if (rows.isEmpty) return const Padding(padding: EdgeInsets.all(24), child: Text('مفيش فلوس مستحقة لموردين', style: TextStyle(color: Colors.white70)));
                 final total = rows.fold<double>(0, (a, e) => a + num0(e['due']));
                 return ListView(shrinkWrap: true, children: [
@@ -737,7 +737,7 @@ class SalariesPage extends StatefulWidget {
 
 class _SalariesPageState extends State<SalariesPage> with SingleTickerProviderStateMixin {
   late String year = '${DateTime.now().year}', month = two(DateTime.now().month);
-  late final tab = TabController(length: 2, vsync: this);
+  late final tab = TabController(length: 2, vsync: this, animationDuration: Duration.zero);
 
   Future<void> pay(BuildContext ctx, Map<String, Object?> e) async {
     if (Session.shift == null) return toast(ctx, 'افتح وردية أولاً');
@@ -764,7 +764,7 @@ class _SalariesPageState extends State<SalariesPage> with SingleTickerProviderSt
           Db.q('SELECT * FROM salaries WHERE business_date LIKE ? ORDER BY time DESC', ['$year-$month-%']),
         ]),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final emps = snap.data![0], hist = snap.data![1];
           final tot = hist.fold<double>(0, (a, e) => a + num0(e['paid_amount']));
           return Scaffold(

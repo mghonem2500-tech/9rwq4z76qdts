@@ -996,7 +996,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
             child: OutlinedButton.icon(
               onPressed: secTesting[fam] == true ? null : () => testSection(fam),
               icon: secTesting[fam] == true
-                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                  ? const StaticSpinner(size: 14)
                   : const Icon(Icons.wifi_tethering, size: 16),
               label: FittedBox(fit: BoxFit.scaleDown, child: Text(secTesting[fam] == true ? 'بيفحص...' : 'فحص الاتصال')),
             ),
@@ -1072,7 +1072,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
 
   @override
   Widget build(BuildContext c) {
-    if (!loaded) return const Center(child: CircularProgressIndicator());
+    if (!loaded) return const Center(child: StaticSpinner(size: 26));
     return ListView(padding: const EdgeInsets.all(14), children: [
       ValueListenableBuilder<bool>(
           valueListenable: Prefs.buffet,
@@ -1210,7 +1210,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
               child: FilledButton.icon(
                 onPressed: saving || testing ? null : saveKey,
                 icon: saving
-                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                    ? const StaticSpinner(size: 16)
                     : const Icon(Icons.save_outlined, size: 18),
                 label: const FittedBox(fit: BoxFit.scaleDown, child: Text('حفظ المفتاح المشترك')),
               ),

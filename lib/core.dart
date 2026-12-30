@@ -29,6 +29,39 @@ String newId([String pre = '']) => '$pre${DateTime.now().microsecondsSinceEpoch.
 double num0(dynamic v) => v == null ? 0 : (v is num ? v.toDouble() : double.tryParse('$v') ?? 0);
 int int0(dynamic v) => v == null ? 0 : (v is num ? v.toInt() : int.tryParse('$v') ?? 0);
 
+/// A static stand-in for a spinner. A spinner is an endless ticker: on a weak phone it
+/// keeps the GPU awake the whole time it is on screen. Same footprint, no motion.
+class StaticSpinner extends StatelessWidget {
+  final double size;
+  final Color color;
+  const StaticSpinner({super.key, this.size = 20, this.color = const Color(0x99FFFFFF)});
+  @override
+  Widget build(BuildContext c) => SizedBox(
+      width: size,
+      height: size,
+      child: Center(child: Icon(Icons.hourglass_top_rounded, size: size * .85, color: color)));
+}
+
+/// A determinate bar drawn as plain boxes: no ticker, no transition.
+class StaticBar extends StatelessWidget {
+  final double value;
+  final double height;
+  final Color color;
+  final Color background;
+  const StaticBar(
+      {super.key, required this.value, this.height = 5, this.color = const Color(0xFFD4AF37), this.background = const Color(0x1AFFFFFF)});
+  @override
+  Widget build(BuildContext c) => ClipRRect(
+      borderRadius: BorderRadius.circular(height / 2),
+      child: Container(
+          height: height,
+          color: background,
+          child: FractionallySizedBox(
+              alignment: AlignmentDirectional.centerStart,
+              widthFactor: value.clamp(0.0, 1.0),
+              child: Container(color: color))));
+}
+
 class Db {
   static late Database d;
   static final changes = ValueNotifier<int>(0);
@@ -363,14 +396,14 @@ class Session {
 Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async {
   final nav = Navigator.of(c, rootNavigator: true);
   var open = true;
-  showDialog<void>(
+  showDialog<void>(animationStyle: AnimationStyle.noAnimation, 
     context: c,
     barrierDismissible: false,
     builder: (_) => PopScope(
       canPop: false,
       child: AlertDialog(
         content: Row(children: [
-          const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
+          const StaticSpinner(size: 22),
           const SizedBox(width: 14),
           Expanded(child: Text(msg)),
         ]),
@@ -390,7 +423,7 @@ Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async
 
 Future<String?> askText(BuildContext c, String title, {String hint = '', bool num = false, String init = ''}) {
   final t = TextEditingController(text: init);
-  return showDialog<String>(
+  return showDialog<String>(animationStyle: AnimationStyle.noAnimation, 
     context: c,
     builder: (d) => AlertDialog(
       title: Text(title),
@@ -444,26 +477,10 @@ class _LuxToast extends StatefulWidget {
 }
 
 class _LuxToastState extends State<_LuxToast> {
-  double v = 0;
-  @override
-  void initState() {
-    super.initState();
-    Future.delayed(const Duration(milliseconds: 20), () {
-      if (mounted) setState(() => v = 1);
-    });
-  }
-
   @override
   Widget build(BuildContext c) => IgnorePointer(
         child: Center(
-          child: AnimatedOpacity(
-            opacity: v,
-            duration: const Duration(milliseconds: 220),
-            child: AnimatedScale(
-              scale: 0.9 + 0.1 * v,
-              duration: const Duration(milliseconds: 260),
-              curve: Curves.easeOutBack,
-              child: Material(
+          child: Material(
                 color: Colors.transparent,
                 child: Container(
                   constraints: const BoxConstraints(maxWidth: 330),
@@ -494,7 +511,7 @@ class _LuxToastState extends State<_LuxToast> {
 
 
 Future<bool> confirmDlg(BuildContext c, String msg) async =>
-    (await showDialog<bool>(
+    (await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
         context: c,
         builder: (d) => AlertDialog(content: Text(msg), actions: [
               TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('لا')),
@@ -502,7 +519,7 @@ Future<bool> confirmDlg(BuildContext c, String msg) async =>
             ]))) ??
     false;
 
-Future<String?> pickOne(BuildContext c, String title, List<String> opts) => showDialog<String>(
+Future<String?> pickOne(BuildContext c, String title, List<String> opts) => showDialog<String>(animationStyle: AnimationStyle.noAnimation, 
     context: c,
     builder: (d) => SimpleDialog(title: Text(title), children: [
           for (final o in opts) SimpleDialogOption(onPressed: () => Navigator.pop(d, o), child: Text(o, style: const TextStyle(fontSize: 16))),

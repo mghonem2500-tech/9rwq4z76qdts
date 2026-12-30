@@ -53,24 +53,15 @@ class Prefs {
 Future<List<Map<String, Object?>>> lowStock() =>
     Db.q('SELECT * FROM inventory WHERE COALESCE(min_stock,0)>0 AND COALESCE(stock,0)<=COALESCE(min_stock,0) ORDER BY (COALESCE(stock,0)/min_stock) ASC, name');
 
-/// Light entrance animation (fade + small slide). Cheap: one tween per widget.
+/// Nothing moves in: the widget is on screen at its final position and opacity.
+/// The class stays so every call site keeps reading the same, and a weak phone never
+/// spends a frame on an entrance.
 class FadeSlide extends StatelessWidget {
   final Widget child;
   final int index;
   const FadeSlide({super.key, required this.child, this.index = 0});
   @override
-  Widget build(BuildContext c) => ValueListenableBuilder<bool>(
-        valueListenable: Prefs.reduceFx,
-        builder: (c, reduce, _) => reduce
-            ? child
-            : TweenAnimationBuilder<double>(
-                tween: Tween(begin: 0, end: 1),
-                duration: Duration(milliseconds: 240 + (index.clamp(0, 12)) * 35),
-                curve: Curves.easeOutCubic,
-                builder: (c, v, ch) => Opacity(opacity: v, child: Transform.translate(offset: Offset(0, (1 - v) * 14), child: ch)),
-                child: child,
-              ),
-      );
+  Widget build(BuildContext c) => child;
 }
 
 /// Depth without blur: a light top edge, a warm body and a soft shadow.
@@ -124,28 +115,13 @@ class GoldTitle extends StatelessWidget {
       );
 }
 
-/// Button press feedback that is one scale tween and nothing else.
-class PressScale extends StatefulWidget {
+/// A button with no press motion: the tap fires, nothing scales.
+class PressScale extends StatelessWidget {
   final Widget child;
   final VoidCallback? onTap;
   const PressScale({super.key, required this.child, this.onTap});
   @override
-  State<PressScale> createState() => _PressScaleState();
-}
-
-class _PressScaleState extends State<PressScale> {
-  bool down = false;
-  @override
-  Widget build(BuildContext c) => ValueListenableBuilder<bool>(
-        valueListenable: Prefs.reduceFx,
-        builder: (c, reduce, _) => GestureDetector(
-          onTapDown: (_) => reduce ? null : setState(() => down = true),
-          onTapCancel: () => reduce ? null : setState(() => down = false),
-          onTapUp: (_) => reduce ? null : setState(() => down = false),
-          onTap: widget.onTap,
-          child: AnimatedScale(scale: down ? .96 : 1, duration: const Duration(milliseconds: 90), child: widget.child),
-        ),
-      );
+  Widget build(BuildContext c) => GestureDetector(onTap: onTap, child: child);
 }
 
 /// Small label/value chip used in headers and stat rows.
@@ -419,17 +395,12 @@ class _HomePageState extends State<HomePage> {
               child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
                 Text(vals[k] == 0 ? '' : vals[k].round().toString(), style: const TextStyle(fontSize: 9, color: Colors.white70)),
                 const SizedBox(height: 3),
-                TweenAnimationBuilder<double>(
-                  tween: Tween(begin: 0, end: vals[k] / mx),
-                  duration: Duration(milliseconds: 500 + k * 60),
-                  curve: Curves.easeOutCubic,
-                  builder: (c, v, _) => Container(
-                    height: 4 + 100 * v,
-                    margin: const EdgeInsets.symmetric(horizontal: 5),
-                    decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(6),
-                        gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [k == 6 ? gold : const Color(0xFFD2A178), const Color(0xFF8A5A3A)])),
-                  ),
+                Container(
+                  height: 4 + 100 * (vals[k] / mx),
+                  margin: const EdgeInsets.symmetric(horizontal: 5),
+                  decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(6),
+                      gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [k == 6 ? gold : const Color(0xFFD2A178), const Color(0xFF8A5A3A)])),
                 ),
                 const SizedBox(height: 4),
                 Text(labels[k], style: TextStyle(fontSize: 10, color: k == 6 ? gold : Colors.white60)),
@@ -459,12 +430,7 @@ class _HomePageState extends State<HomePage> {
                 Text('${num0(top[k]['q']).round()} ×  ${money(num0(top[k]['t']))}', style: const TextStyle(color: Colors.white70, fontSize: 12)),
               ]),
               const SizedBox(height: 4),
-              TweenAnimationBuilder<double>(
-                tween: Tween(begin: 0, end: num0(top[k]['t']) / mx),
-                duration: const Duration(milliseconds: 600),
-                curve: Curves.easeOut,
-                builder: (c, v, _) => ClipRRect(borderRadius: BorderRadius.circular(4), child: LinearProgressIndicator(value: v, minHeight: 5, backgroundColor: Colors.white10, color: gold)),
-              ),
+              StaticBar(value: num0(top[k]['t']) / mx, color: gold, background: Colors.white10),
             ]),
           ),
       ]),
@@ -611,7 +577,7 @@ class _PosPageState extends State<PosPage> {
   Widget build(BuildContext c) => DbGroupsBuilder(const ['orders'], (ctx) => FutureBuilder<List<Object>>(
         future: load(),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final tables = snap.data![0] as List<Map<String, Object?>>;
           final ords = {for (final o in snap.data![1] as List<Map<String, Object?>>) '${o['table_id']}': o};
           final rents = {for (final r in snap.data![2] as List<Map<String, Object?>>) '${r['table_id']}': r};

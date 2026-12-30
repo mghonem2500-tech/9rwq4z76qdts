@@ -22,7 +22,7 @@ class InventoryPage extends StatelessWidget {
     String unit = '${m?['unit'] ?? 'جرام'}';
     const units = ['قطعة', 'كيلو', 'جرام', 'لتر', 'مل', 'علبة', 'كيس', 'كرتون'];
     if (!units.contains(unit)) unit = 'قطعة';
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
         context: ctx,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -218,7 +218,7 @@ class ItemsPage extends StatelessWidget {
     final mats = [for (final m in parseJsonList('${it?['raw_materials']}')) if (m is Map) {'material': '${m['material']}', 'quantity': num0(m['quantity'])}];
     final inv = [for (final r in await Db.q('SELECT name FROM inventory ORDER BY name')) '${r['name']}'];
     if (!ctx.mounted) return;
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
         context: ctx,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -350,7 +350,7 @@ class _EmpConsumptionPageState extends State<EmpConsumptionPage> {
   }
 
   Future<void> limits(BuildContext ctx) async {
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
         context: ctx,
         builder: (d) => StatefulBuilder(builder: (d, set) {
               return FutureBuilder(
@@ -452,6 +452,7 @@ class SettingsHub extends StatelessWidget {
   @override
   Widget build(BuildContext c) => DefaultTabController(
         length: 6,
+        animationDuration: Duration.zero,
         child: Column(children: [
           const TabBar(isScrollable: true, indicatorColor: gold, labelColor: gold, tabs: [
             Tab(text: 'عام'),
@@ -708,7 +709,7 @@ class DashboardPage extends StatelessWidget {
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder<Map<String, dynamic>>(
         future: load(),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final d = snap.data!;
           final st = d['st'] as Map<String, double>;
           return ListView(padding: const EdgeInsets.only(bottom: 30), children: [
@@ -894,7 +895,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         if (ctx.mounted) toast(ctx, 'تم نسخ التقرير CSV');
                       }),
                 ])),
-            if (!snap.hasData) const Padding(padding: EdgeInsets.all(30), child: Center(child: CircularProgressIndicator())),
+            if (!snap.hasData) const Padding(padding: EdgeInsets.all(30), child: Center(child: StaticSpinner(size: 26))),
             if (snap.hasData && rows.isEmpty) const Padding(padding: EdgeInsets.all(30), child: Center(child: Text('لا توجد بيانات'))),
             if (rows.isNotEmpty)
               SingleChildScrollView(

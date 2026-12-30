@@ -612,15 +612,8 @@ class AssistantBubble extends StatefulWidget {
   State<AssistantBubble> createState() => _AssistantBubbleState();
 }
 
-class _AssistantBubbleState extends State<AssistantBubble> with SingleTickerProviderStateMixin {
-  late final AnimationController pulse = AnimationController(vsync: this, duration: const Duration(seconds: 2))..repeat(reverse: true);
+class _AssistantBubbleState extends State<AssistantBubble> {
   double top = 0.55;
-
-  @override
-  void dispose() {
-    pulse.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext c) {
@@ -630,23 +623,20 @@ class _AssistantBubbleState extends State<AssistantBubble> with SingleTickerProv
       top: (h * top).clamp(80, h - 200),
       child: GestureDetector(
         onVerticalDragUpdate: (d) => setState(() => top = (top + d.delta.dy / h).clamp(0.12, 0.8)),
-        onTap: () => showModalBottomSheet(
+        onTap: () => showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
             context: c,
             isScrollControlled: true,
             backgroundColor: Colors.transparent,
             builder: (_) => const AssistantSheet()),
-        child: AnimatedBuilder(
-          animation: pulse,
-          builder: (c, _) => Container(
-            width: 54,
-            height: 54,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFFF2D675), Color(0xFFB8892B)]),
-              boxShadow: [BoxShadow(color: gold.withOpacity(.25 + .3 * pulse.value), blurRadius: 10 + 12 * pulse.value, spreadRadius: 1 + 3 * pulse.value)],
-            ),
-            child: const Icon(Icons.coffee_rounded, color: Color(0xFF241912), size: 28),
+        child: Container(
+          width: 54,
+          height: 54,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFFF2D675), Color(0xFFB8892B)]),
+            boxShadow: [BoxShadow(color: gold.withOpacity(.45), blurRadius: 18, spreadRadius: 2)],
           ),
+          child: const Icon(Icons.coffee_rounded, color: Color(0xFF241912), size: 28),
         ),
       ),
     );
@@ -783,7 +773,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
   void add(_Msg m) {
     setState(() => msgs.add(m));
     Future.delayed(const Duration(milliseconds: 80), () {
-      if (scroll.hasClients) scroll.animateTo(scroll.position.maxScrollExtent, duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
+      if (scroll.hasClients) scroll.jumpTo(scroll.position.maxScrollExtent);
     });
   }
 

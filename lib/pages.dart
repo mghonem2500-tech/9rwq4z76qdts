@@ -84,7 +84,7 @@ class ShiftsPage extends StatelessWidget {
       return;
     }
     // The dialog opens immediately; the expected cash is computed behind it, with a spinner, never in front of it.
-    final exp = await showDialog<double>(context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
+    final exp = await showDialog<double>(animationStyle: AnimationStyle.noAnimation, context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
     if (exp == null) return;
     if (!c.mounted) return;
     final fields = <String, Object?>{
@@ -103,7 +103,7 @@ class ShiftsPage extends StatelessWidget {
   Widget build(BuildContext c) => DbBuilder((ctx) => FutureBuilder(
         future: Future.wait([Session.loadShift(), Db.q('SELECT * FROM shifts ORDER BY start_time DESC LIMIT 40')]),
         builder: (ctx, snap) {
-          if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+          if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
           final cur = snap.data![0] as Map<String, Object?>?;
           final list = snap.data![1] as List<Map<String, Object?>>;
           return ListView(padding: const EdgeInsets.all(8), children: [
@@ -309,7 +309,7 @@ class _CloseShiftDialogState extends State<CloseShiftDialog> {
             ? Text(_err!)
             : _exp == null
                 ? const Row(children: [
-                    SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)),
+                    StaticSpinner(size: 22),
                     SizedBox(width: 14),
                     Expanded(child: Text('بنحسب الكاش المتوقع في الدرج...')),
                   ])

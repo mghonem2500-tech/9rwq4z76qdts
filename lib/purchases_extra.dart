@@ -274,7 +274,7 @@ Future<void> newPurchaseInvoice(BuildContext ctx, {String? supplierId}) async {
   List<Map<String, Object?>> lines = [];
   final tot = TextEditingController(), paid = TextEditingController(text: '0'), notes = TextEditingController();
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(
+  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -391,7 +391,7 @@ Future<void> editPurchaseInvoice(BuildContext ctx, Map<String, Object?> i) async
   final notes = TextEditingController(text: '${i['notes'] ?? ''}');
   final tot = TextEditingController(text: '${num0(i['total_amount']).round()}');
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(
+  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -483,7 +483,7 @@ class _PurchaseOrdersPageState extends State<PurchaseOrdersPage> {
         body: DbBuilder((ctx) => FutureBuilder<List<Map<String, Object?>>>(
               future: _load(),
               builder: (ctx, snap) {
-                if (!snap.hasData) return const Center(child: CircularProgressIndicator());
+                if (!snap.hasData) return const Center(child: StaticSpinner(size: 26));
                 final list = snap.data!;
                 if (list.isEmpty) {
                   return const Center(child: Text('مفيش أوامر شراء. اضغط + لعمل أمر جديد.'));
@@ -516,7 +516,7 @@ class _PurchaseOrdersPageState extends State<PurchaseOrdersPage> {
   void _detail(BuildContext ctx, Map<String, Object?> o) {
     final lines = decodeLines(o['items_json']);
     final converted = '${o['status']}' == 'converted';
-    showModalBottomSheet(
+    showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
       context: ctx,
       isScrollControlled: true,
       backgroundColor: const Color(0xFF241912),
@@ -592,7 +592,7 @@ Future<void> newPurchaseOrder(BuildContext ctx, {List<Map<String, Object?>> pref
   List<Map<String, Object?>> lines = List<Map<String, Object?>>.from(prefill);
   final notes = TextEditingController();
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(
+  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -740,7 +740,7 @@ Future<void> newPurchaseReturn(BuildContext ctx) async {
   List<Map<String, Object?>> manual = [];
   final qtyCtl = <String, TextEditingController>{};
   final notes = TextEditingController();
-  final ok = await showDialog<bool>(
+  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) {
@@ -933,7 +933,7 @@ Future<void> showSupplierStatement(BuildContext ctx, String supplierId) async {
   }
 
   if (!ctx.mounted) return;
-  showModalBottomSheet(
+  showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     isScrollControlled: true,
     backgroundColor: const Color(0xFF241912),
@@ -1011,7 +1011,7 @@ Future<void> pickSupplierStatement(BuildContext ctx) async {
     return;
   }
   if (!ctx.mounted) return;
-  showModalBottomSheet(
+  showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
     context: ctx,
     backgroundColor: const Color(0xFF241912),
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),

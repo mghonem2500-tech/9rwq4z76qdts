@@ -5,12 +5,34 @@ const gold = Color(0xFFD4AF37);
 const ink = Color(0xFF241912);
 const panel = Color(0xFF34261D);
 
+/// Screens open instantly: the incoming page is drawn, no slide, no fade, no zoom.
+class NoMotionPageTransitionsBuilder extends PageTransitionsBuilder {
+  const NoMotionPageTransitionsBuilder();
+  @override
+  Widget buildTransitions<T>(PageRoute<T>? route, BuildContext context, Animation<double> animation,
+          Animation<double> secondaryAnimation, Widget child) =>
+      child;
+}
+
 ThemeData luxTheme() {
   final base = ColorScheme.fromSeed(seedColor: gold, brightness: Brightness.dark).copyWith(
       primary: gold, onPrimary: Colors.black, surface: panel, secondary: const Color(0xFFB08D57));
   return ThemeData(
     useMaterial3: true,
     colorScheme: base,
+    // No motion, anywhere. Ripples, page slides and fades are decoration, and on a weak
+    // phone every frame of them is time the cashier waits. Screens are on screen at once.
+    splashFactory: NoSplash.splashFactory,
+    splashColor: Colors.transparent,
+    highlightColor: const Color(0x22D4AF37),
+    pageTransitionsTheme: const PageTransitionsTheme(builders: {
+      TargetPlatform.android: NoMotionPageTransitionsBuilder(),
+      TargetPlatform.iOS: NoMotionPageTransitionsBuilder(),
+      TargetPlatform.fuchsia: NoMotionPageTransitionsBuilder(),
+      TargetPlatform.linux: NoMotionPageTransitionsBuilder(),
+      TargetPlatform.macOS: NoMotionPageTransitionsBuilder(),
+      TargetPlatform.windows: NoMotionPageTransitionsBuilder(),
+    }),
     // Latin glyphs (model names, API keys, numbers) must never fall back to tofu
     // if an Arabic-only font is ever set as the app font: Android always ships Roboto.
     fontFamilyFallback: const ['Roboto', 'Noto Sans Arabic', 'Noto Naskh Arabic', 'Noto Sans', 'sans-serif'],

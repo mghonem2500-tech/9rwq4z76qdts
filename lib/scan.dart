@@ -13,7 +13,7 @@ import 'extras.dart';
 /// Camera / gallery capture with a CamScanner-style crop + clean-up step.
 /// Returns the saved image path, or null if the user cancelled.
 Future<String?> scanDocument(BuildContext c, {String prefix = 'scan'}) async {
-  final source = await showModalBottomSheet<ImageSource>(
+  final source = await showModalBottomSheet<ImageSource>(sheetAnimationStyle: AnimationStyle.noAnimation, 
     context: c,
     backgroundColor: const Color(0xFF241912),
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
@@ -117,13 +117,13 @@ class _CropScreenState extends State<CropScreen> {
           actions: [
             TextButton.icon(
               onPressed: busy ? null : _done,
-              icon: busy ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.check),
+              icon: busy ? const StaticSpinner(size: 16) : const Icon(Icons.check),
               label: const Text('تم'),
             ),
           ],
         ),
         body: image == null
-            ? const Center(child: CircularProgressIndicator())
+            ? const Center(child: StaticSpinner(size: 26))
             : Stack(children: [
                 Positioned(left: box.dx, top: box.dy, width: shown.width, height: shown.height, child: Image.memory(widget.bytes, fit: BoxFit.fill)),
                 Positioned.fill(

@@ -147,7 +147,7 @@ class Sync {
         await Db.setKv('notif_asked', '1');
         final c = navKey.currentContext;
         if (c != null && c.mounted) {
-          await showDialog<void>(
+          await showDialog<void>(animationStyle: AnimationStyle.noAnimation, 
               context: c,
               builder: (_) => Directionality(
                   textDirection: TextDirection.rtl,
@@ -1333,7 +1333,7 @@ class SyncIcon extends StatelessWidget {
       if (pull == null || pull.expected != null) return idle!;
       return IconButton(
         tooltip: 'بيزامن ${syncTableLabel(pull.table)} • ${pull.loaded} صف اتراجع',
-        icon: const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: gold)),
+        icon: const StaticSpinner(size: 20, color: gold),
         onPressed: () => toast(c, 'بيزامن ${syncTableLabel(pull.table)} • ${pull.loaded} صف اتراجع'),
       );
     },
@@ -1514,10 +1514,11 @@ class _ShellState extends State<Shell> {
                 ],
               ),
         body: Stack(children: [
-          AnimatedSwitcher(duration: const Duration(milliseconds: 220), child: KeyedSubtree(key: ValueKey(i), child: pages[i].$3)),
+          KeyedSubtree(key: ValueKey(i), child: pages[i].$3),
           const AssistantBubble(),
         ]),
         bottomNavigationBar: NavigationBar(
+          animationDuration: Duration.zero,
           selectedIndex: i,
           onDestinationSelected: (v) => setState(() => i = v),
           destinations: [for (final p in pages) NavigationDestination(icon: Icon(p.$2), label: p.$1)],
@@ -1634,7 +1635,7 @@ class UsersPage extends StatelessWidget {
     var role = '${u['role'] ?? 'cashier'}';
     final sel = <String>{for (final k in permLabels.keys) if (perms[k] == true) k};
     var all = perms['all'] == true || role == 'admin';
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
       context: ctx,
       builder: (d) => StatefulBuilder(
         builder: (d, setD) => AlertDialog(
@@ -1778,7 +1779,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _install(BuildContext c, UpdateInfo u) async {
-    final ok = await showDialog<bool>(
+    final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
         context: c,
         builder: (_) => AlertDialog(
               title: Text('تحديث إلى نسخة ${u.build}'),
@@ -1814,7 +1815,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 FilledButton(onPressed: busy ? null : () => _checkUpdate(c), child: const Text('فيه تحديث؟')),
                 if (u != null) FilledButton.tonal(onPressed: busy ? null : () => _install(c, u), child: Text('حمّل نسخة ${u.build}')),
               ]),
-              if (prog != null) Padding(padding: const EdgeInsets.only(top: 8), child: LinearProgressIndicator(value: prog)),
+              if (prog != null) Padding(padding: const EdgeInsets.only(top: 8), child: StaticBar(value: prog)),
               if (upMsg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 8), child: Text(upMsg, style: const TextStyle(fontSize: 13))),
               if (u != null && upMsg.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('فيه تحديث جديد جاهز.', style: TextStyle(fontSize: 13))),
             ]),
@@ -1887,7 +1888,7 @@ class _SettingsPageState extends State<SettingsPage> {
               onPressed: () async {
                 if (c.mounted) toast(c, 'بيختبر الاتصال...');
                 final r = await Sync.test();
-                if (c.mounted) showDialog(context: c, builder: (_) => AlertDialog(title: const Text('نتيجة اختبار الاتصال'), content: Text(r), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('تمام'))]));
+                if (c.mounted) showDialog(animationStyle: AnimationStyle.noAnimation, context: c, builder: (_) => AlertDialog(title: const Text('نتيجة اختبار الاتصال'), content: Text(r), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('تمام'))]));
               },
               child: const Text('اختبار الاتصال')),
           OutlinedButton(
@@ -1903,7 +1904,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 if (!c.mounted) return;
                 final total = miss.values.fold<int>(0, (a, b) => a + b.length);
                 if (total == 0) {
-                  await showDialog<void>(
+                  await showDialog<void>(animationStyle: AnimationStyle.noAnimation, 
                       context: c,
                       builder: (_) => AlertDialog(
                             title: const Text('البيانات'),
@@ -1912,7 +1913,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           ));
                   return;
                 }
-                final ok = await showDialog<bool>(
+                final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
                     context: c,
                     builder: (_) => AlertDialog(
                           title: const Text('فيه بيانات ناقصة على السيرفر'),

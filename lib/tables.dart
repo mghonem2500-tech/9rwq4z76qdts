@@ -113,8 +113,7 @@ class _TablesPageState extends State<TablesPage> {
     } else {
       pill = _pill('متاحة', const Color(0xFF2E9E3E), Colors.white, Icons.check);
     }
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 300),
+    return Container(
       decoration: BoxDecoration(
         gradient: const LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF4A3526), Color(0xFF2E2118)]),
         borderRadius: BorderRadius.circular(16),
@@ -282,7 +281,7 @@ class _TablesPageState extends State<TablesPage> {
 
   @override
   Widget build(BuildContext c) {
-    if (loading) return const Center(child: CircularProgressIndicator());
+    if (loading) return const Center(child: StaticSpinner(size: 26));
     final shown = tables.where((x) => filter == 'all' || kindOf(x) == filter).toList();
     final busyCount = tables.where((x) => (counts['${x['id']}'] ?? 0) > 0 || rentals.any((r) => '${r['table_id']}' == '${x['id']}')).length;
     return ListView(padding: EdgeInsets.zero, children: [
@@ -546,7 +545,7 @@ class _TableDetailState extends State<TableDetail> {
     final total = ordersTotal + taxAmt + (snap == null ? 0 : snap['amount'] as double);
     if (selOrders.isEmpty && rental == null) return toast(context, 'حدد أصناف للإغلاق');
     String method = 'cash';
-    final ok = await showDialog<bool>(
+    final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
         context: context,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -605,7 +604,7 @@ class _TableDetailState extends State<TableDetail> {
       ..writeln('الدفع: ${{'cash': 'نقدي', 'card': 'بطاقة', 'transfer': 'تحويل'}[method]}')
       ..writeln(foot);
     if (!mounted) return;
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
         context: context,
         builder: (d) => AlertDialog(
               title: const Text('فاتورة'),
@@ -655,7 +654,7 @@ class _TableDetailState extends State<TableDetail> {
     final name = TextEditingController(text: '${cfg?['customer_name'] ?? ''}');
     String? picked = '${cfg?['customer_name'] ?? ''}';
     var save = true;
-    await showDialog(
+    await showDialog(animationStyle: AnimationStyle.noAnimation, 
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, setD) => AlertDialog(
@@ -699,7 +698,7 @@ class _TableDetailState extends State<TableDetail> {
 
   /// Current orders of this table, in a bottom sheet.
   void ordersSheet() {
-    showModalBottomSheet(
+    showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
       context: context,
       backgroundColor: const Color(0xFF241912),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),

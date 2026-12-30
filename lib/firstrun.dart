@@ -82,7 +82,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
         return;
       }
       if (!mounted) return;
-      final ok = await showDialog<bool>(
+      final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
           context: context,
           builder: (c) => AlertDialog(
                 title: Text('هيتحمل $total صف'),
@@ -207,9 +207,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
                   padding: EdgeInsets.all(8),
                   child: Text('استيراد قاعدة بيانات من الجهاز', style: TextStyle(fontSize: 16)))),
           if (busy && progress == null)
-            const Padding(
-                padding: EdgeInsets.only(top: 12),
-                child: LinearProgressIndicator()),
+            const Padding(padding: EdgeInsets.only(top: 12), child: StaticBar(value: .4)),
           if (progress case final p?)
             Padding(
               padding: const EdgeInsets.only(top: 16),
@@ -225,12 +223,10 @@ class _FirstRunPageState extends State<FirstRunPage> {
                         style: const TextStyle(
                             color: gold, fontWeight: FontWeight.bold)),
                     const SizedBox(height: 8),
-                    LinearProgressIndicator(
+                    StaticBar(
                         value: finished
                             ? 1
-                            : (p.loaded < p.expected!
-                                ? p.loaded / p.expected!
-                                : null),
+                            : (p.loaded < p.expected! ? p.loaded / p.expected! : .4),
                         color: gold),
                     const SizedBox(height: 8),
                     Text('اتحمّل ${p.loaded} من ${p.expected} صف',

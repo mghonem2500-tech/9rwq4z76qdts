@@ -14,7 +14,7 @@ class AgentInspectorSheet extends StatelessWidget {
   final AgentTurn turn;
   const AgentInspectorSheet({super.key, required this.turn});
 
-  static Future<void> show(BuildContext c, AgentTurn turn) => showModalBottomSheet(
+  static Future<void> show(BuildContext c, AgentTurn turn) => showModalBottomSheet(sheetAnimationStyle: AnimationStyle.noAnimation, 
         context: c,
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
