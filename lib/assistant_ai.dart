@@ -400,46 +400,6 @@ String googleError(String body, int code) {
   return '${t.length > 240 ? t.substring(0, 240) : t} (HTTP $code)';
 }
 
-/// Every model id the key can use that actually takes generateContent.
-/// Google pages this list (50 by default), so a single request can hide the model we
-/// want: the Flash ids sat past the first page and the app said "no model for this key".
-Future<List<String>> listModels(String key) async {
-  final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-  final out = <String>[];
-  try {
-    String? page;
-    for (var i = 0; i < 5; i++) {
-      final uri = Uri.https('generativelanguage.googleapis.com', '/v1beta/models', {
-        'pageSize': '1000',
-        if (page != null) 'pageToken': page,
-      });
-      final r = await c.getUrl(uri);
-      r.headers.set('x-goog-api-key', key.trim());
-      final res = await r.close().timeout(const Duration(seconds: 20));
-      final body = await res.transform(utf8.decoder).join();
-      if (res.statusCode >= 300) break;
-      final data = jsonDecode(body);
-      final models = data['models'];
-      if (models is List) {
-        for (final m in models) {
-          if (m is! Map || m['name'] == null) continue;
-          final methods = m['supportedGenerationMethods'];
-          final canGenerate = methods is List ? methods.contains('generateContent') : true;
-          if (!canGenerate) continue;
-          final id = '${m['name']}'.replaceFirst('models/', '');
-          if (!out.contains(id)) out.add(id);
-        }
-      }
-      final next = data['nextPageToken'];
-      page = next is String && next.isNotEmpty ? next : null;
-      if (page == null) break;
-    }
-  } catch (_) {
-  } finally {
-    c.close();
-  }
-  return out;
-}
 
 /// The best Gemini Flash id from what the key actually offers.
 /// Google renames these as versions roll (3.5 -> 3.6 -> 3.8) and keeps the old names
@@ -487,10 +447,6 @@ String? pickGemma(List<String> ids) {
   }
   return null;
 }
-
-/// The id to start with for one model. No network: the built-in table is the answer, and a
-/// 404 from Google is what moves on to the next entry.
-Future<String?> resolveModel(String key, String family) async => firstKnownModel(family);
 
 /// One-tap connection check: resolves the model and sends a tiny prompt.
 /// Returns (ok, message) in Arabic for the settings screen.
