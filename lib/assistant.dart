@@ -8,6 +8,7 @@ import 'assistant_ai.dart';
 import 'agent_tools.dart';
 import 'agent_inspector.dart';
 import 'agent_llm.dart';
+import 'voice_note.dart';
 import 'main.dart';
 import 'tables.dart';
 
@@ -665,12 +666,17 @@ class _AssistantSheetState extends State<AssistantSheet> {
   AgentTurn? lastTurn;
   AgentChat? _chat;
   AgentChat get chat => _chat ??= AgentChat();
+  bool noteRec = false;
+  bool aiReady = false;
 
   @override
   void initState() {
     super.initState();
     _initVoice();
     loadProgress();
+    AiConfig.load().then((c) {
+      if (mounted) setState(() => aiReady = c.ready);
+    }).catchError((_) {});
     say('أيوه يا معلمي اؤمرني عاوز إيه', keys: ['greet']);
     openingAlert();
   }
@@ -959,15 +965,49 @@ class _AssistantSheetState extends State<AssistantSheet> {
     say('معلش يا ${Session.name}، العملية دي محتاجة صلاحية «$label». كلم المدير يفعّلها لك.', keys: []);
   }
 
+  /// A voice note: the audio goes to the model as an audio part, and the model's own
+  /// sentence (plus the تأكيد card for anything that changes data) is the confirmation.
+  Future<void> toggleNote() async {
+    if (noteRec) {
+      final note = await VoiceNote.stop();
+      if (mounted) setState(() => noteRec = false);
+      if (note == null) {
+        say('الرسالة الصوتية قصيرة أوي، جرّب تاني.', keys: ['not_understood']);
+        return;
+      }
+      add(_Msg('🎤 ملاحظة صوتية (${note.seconds} ث)', true));
+      final done = await toolTurn('', parts: [
+        {
+          'inlineData': {'mimeType': note.mime, 'data': note.b64}
+        }
+      ]);
+      if (!done) say('مش عارف أفهم الملاحظة دلوقتي. جرّب تاني أو اكتب.', keys: ['not_understood']);
+      return;
+    }
+    if (!await VoiceNote.allowed()) {
+      say('محتاج إذن الميكروفون عشان أسجل ملاحظة صوتية.', keys: ['mic_off']);
+      return;
+    }
+    try {
+      await Voice.stop();
+    } catch (_) {}
+    if (await VoiceNote.start()) {
+      if (mounted) setState(() => noteRec = true);
+      say('سجل يا معلمي، واضغط الزرار تاني عشان أبعت.', keys: ['ok']);
+    } else {
+      say('مش عارف أسجل دلوقتي. جرّب تاني أو اكتب.', keys: ['mic_off']);
+    }
+  }
+
   /// The model turn: it streams into the chat as it arrives, runs the read-only tools
   /// itself, and stops at any tool that changes data until the user says تأكيد.
-  Future<bool> toolTurn(String t) async {
+  Future<bool> toolTurn(String t, {List<Map<String, Object?>> parts = const []}) async {
     final c = chat;
     var streamed = false;
     var idx = -1;
     LlmTurn? turn;
     try {
-      turn = await c.ask(t, onText: (soFar) {
+      turn = await c.ask(t, parts: parts, onText: (soFar) {
         if (!mounted) return;
         if (!streamed) {
           streamed = true;
@@ -1555,6 +1595,16 @@ class _AssistantSheetState extends State<AssistantSheet> {
                       style: IconButton.styleFrom(backgroundColor: listening ? Colors.redAccent : gold, foregroundColor: Colors.black),
                       onPressed: listen,
                       icon: Icon(listening ? Icons.stop : Icons.mic)),
+                  if (aiReady) ...[
+                    const SizedBox(width: 4),
+                    IconButton.filled(
+                        tooltip: 'ملاحظة صوتية',
+                        style: IconButton.styleFrom(
+                            backgroundColor: noteRec ? Colors.redAccent : const Color(0xFF4A382B),
+                            foregroundColor: noteRec ? Colors.white : gold),
+                        onPressed: toggleNote,
+                        icon: Icon(noteRec ? Icons.stop_circle : Icons.graphic_eq)),
+                  ],
                 ]),
               ),
             ),
