@@ -154,4 +154,89 @@ void main() {
       }
     }
   });
+
+  test('the supplier, treasury, stock and people tools read real rows', () async {
+    await fixture(role: 'admin');
+    await Db.insert('suppliers', {'id': 'sup1', 'name': 'الخير', 'phone': '0100', 'created_at': ts(DateTime.now())});
+    await Db.insert('supplier_invoices', {
+      'id': 'inv1',
+      'supplier_id': 'sup1',
+      'invoice_date': bizDate(),
+      'total_amount': 1000.0,
+      'paid_amount': 400.0,
+      'created_at': ts(DateTime.now()),
+    });
+    await Db.insert('customers', {'id': 'cus1', 'customer_name': 'الكابتن', 'phone': '', 'created_at': ts(DateTime.now())});
+    await Db.insert('inventory', {'id': 'raw1', 'name': 'بن', 'stock': 4.0, 'unit': 'كجم', 'min_stock': 2.0});
+    await Db.insert('users', {
+      'id': 'u9',
+      'username': 'mohamed',
+      'display_name': 'محمد',
+      'password': 'x',
+      'role': 'admin',
+      'permissions': '{"all":true}',
+      'created_at': ts(DateTime.now()),
+    });
+
+    final bal = await AgentTools.call('supplier_balance', {'supplier': 'الخير'});
+    expect(bal.result.ok, isTrue, reason: bal.result.say);
+    expect(bal.result.say, contains('600'));
+
+    final unpaid = await AgentTools.call('unpaid_invoices', {});
+    expect(unpaid.result.ok, isTrue, reason: unpaid.result.say);
+
+    final cust = await AgentTools.call('list_customers', {});
+    expect(cust.result.ok, isTrue, reason: cust.result.say);
+    expect(cust.result.say, contains('الكابتن'));
+
+    final sup = await AgentTools.call('list_suppliers', {});
+    expect(sup.result.ok, isTrue, reason: sup.result.say);
+
+    final stock = await AgentTools.call('stock_of', {'item': 'بن'});
+    expect(stock.result.ok, isTrue, reason: stock.result.say);
+    expect(stock.result.say, contains('4'));
+
+    final products = await AgentTools.call('list_products', {});
+    expect(products.result.ok, isTrue, reason: products.result.say);
+
+    final users = await AgentTools.call('list_users', {});
+    expect(users.result.ok, isTrue, reason: users.result.say);
+
+    final rentals = await AgentTools.call('open_rentals', {});
+    expect(rentals.result.ok, isTrue, reason: rentals.result.say);
+
+    final exp = await AgentTools.call('expenses_list', {});
+    expect(exp.result.ok, isTrue, reason: exp.result.say);
+
+    final tr = await AgentTools.call('treasury_today', {});
+    expect(tr.result.ok, isTrue, reason: tr.result.say);
+  });
+
+  test('a price change is the manager\'s call and lands in the menu', () async {
+    await fixture(role: 'cashier');
+    final no = await AgentTools.call('edit_price', {'item': 'قهوة', 'price': 30});
+    expect(no.result.ok, isFalse);
+    expect(no.result.say, contains('المدير'));
+
+    await fixture(role: 'admin');
+    final yes = await AgentTools.call('edit_price', {'item': 'قهوة', 'price': 30});
+    expect(yes.result.ok, isTrue, reason: yes.result.say);
+    final row = await Db.one("SELECT price FROM items WHERE name='قهوة'");
+    expect(num0(row?['price']), 30);
+  });
+
+  test('treasury and customer writes go through the real tables', () async {
+    await fixture(role: 'admin');
+    final tr = await AgentTools.call('treasury_add', {'description': 'كهربا', 'amount': 250});
+    expect(tr.result.ok, isTrue, reason: tr.result.say);
+    final admin = await Db.q('SELECT * FROM admin_expenses');
+    expect(admin.length, 1);
+    expect(num0(admin.first['amount']), 250);
+
+    final c = await AgentTools.call('add_customer', {'name': 'الكابتن'});
+    expect(c.result.ok, isTrue, reason: c.result.say);
+    final again = await AgentTools.call('add_customer', {'name': 'الكابتن'});
+    expect(again.result.ok, isFalse, reason: 'the same customer must not be added twice');
+    expect((await Db.q('SELECT * FROM customers')).length, 1);
+  });
 }

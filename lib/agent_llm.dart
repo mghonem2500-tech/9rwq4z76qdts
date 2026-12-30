@@ -60,13 +60,14 @@ List<Map<String, dynamic>> toolDeclarations() => [
         {
           'name': t.name,
           'description': t.description,
-          'parameters': {
-            'type': 'OBJECT',
-            'properties': {
-              for (final e in t.params.entries) e.key: _prop(e.value),
+          if (t.params.isNotEmpty)
+            'parameters': {
+              'type': 'OBJECT',
+              'properties': {
+                for (final e in t.params.entries) e.key: _prop(e.value),
+              },
+              'required': t.params.keys.toList(),
             },
-            'required': t.params.keys.toList(),
-          },
         },
     ];
 

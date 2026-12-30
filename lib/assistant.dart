@@ -668,12 +668,14 @@ class _AssistantSheetState extends State<AssistantSheet> {
   AgentChat get chat => _chat ??= AgentChat();
   bool noteRec = false;
   bool aiReady = false;
+  bool offline = false;
 
   @override
   void initState() {
     super.initState();
     _initVoice();
     loadProgress();
+    offline = Prefs.offline.value;
     AiConfig.load().then((c) {
       if (mounted) setState(() => aiReady = c.ready);
     }).catchError((_) {});
@@ -1504,6 +1506,16 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 Container(padding: const EdgeInsets.all(8), decoration: const BoxDecoration(shape: BoxShape.circle, color: gold), child: const Icon(Icons.coffee_rounded, color: Color(0xFF241912))),
                 const SizedBox(width: 10),
                 const Expanded(child: Text('القهوجي', style: TextStyle(color: gold, fontSize: 20, fontWeight: FontWeight.bold))),
+                if (offline)
+                  Container(
+                    margin: const EdgeInsets.only(right: 2),
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                        color: const Color(0xFF4A382B),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: const Color(0x88D4AF37))),
+                    child: const Text('أوفلاين · القواعد المحلية', style: TextStyle(fontSize: 10, color: Color(0xFFD4AF37))),
+                  ),
                 IconButton(
                     tooltip: 'الرد الصوتي',
                     icon: Icon(voiceReply ? Icons.volume_up : Icons.volume_off, color: voiceReply ? gold : Colors.white38),

@@ -85,6 +85,9 @@ void main() {
       'close_shift',
       'add_expense',
       'pay_salary',
+      'edit_price',
+      'add_customer',
+      'treasury_add',
     };
     for (final t in AgentTools.all) {
       expect(t.needsConfirm, mustAsk.contains(t.name), reason: 'needsConfirm wrong for ${t.name}');

@@ -91,6 +91,32 @@ class AgentTools {
     return null;
   }
 
+  static Future<Map<String, Object?>?> _supplier(Object? arg) async {
+    final s = norm('${arg ?? ''}');
+    if (s.isEmpty) return null;
+    final all = await Db.q('SELECT * FROM suppliers');
+    for (final x in all) {
+      if (norm('${x['name']}') == s) return x;
+    }
+    for (final x in all) {
+      if (norm('${x['name']}').contains(s) || s.contains(norm('${x['name']}'))) return x;
+    }
+    return null;
+  }
+
+  static Future<Map<String, Object?>?> _raw(Object? arg) async {
+    final s = norm('${arg ?? ''}');
+    if (s.isEmpty) return null;
+    final all = await Db.q('SELECT * FROM inventory');
+    for (final x in all) {
+      if (norm('${x['name']}') == s) return x;
+    }
+    for (final x in all) {
+      if (norm('${x['name']}').contains(s)) return x;
+    }
+    return null;
+  }
+
   static Future<List<Map<String, Object?>>> _ordersOf(String tableId) =>
       Db.q('SELECT * FROM orders WHERE table_id=? ORDER BY id', [tableId]);
 
@@ -480,6 +506,192 @@ class AgentTools {
         final tot = r.fold<double>(0, (x, e) => x + num0(e['paid_amount']));
         return AgentResult(true, 'رواتب النهاردة ${money(tot)} لـ ${r.map((e) => '${e['employee_name']}').join('، ')}.',
             {'total': tot});
+      },
+    ),
+    AgentTool(
+      name: 'list_products',
+      label: 'المنيو والأسعار',
+      permissions: const ['view_products'],
+      description: 'أصناف المنيو وأسعارها.',
+      run: (_) async {
+        final r = await Db.q('SELECT name, price FROM items ORDER BY sort_order, name');
+        if (r.isEmpty) return AgentResult.fail('مفيش أصناف في المنيو لسه.');
+        final head = r.take(12).map((e) => '${e['name']} ${money(num0(e['price']))}').join('، ');
+        return AgentResult(true, 'المنيو ${r.length} صنف: $head${r.length > 12 ? ' وكمان ${r.length - 12}' : ''}.',
+            {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'edit_price',
+      label: 'تغيير سعر صنف',
+      permissions: const ['view_products'],
+      needsConfirm: true,
+      description: 'يغيّر سعر صنف في المنيو. للمدير بس.',
+      params: const {'item': 'text', 'price': 'number'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('تغيير الأسعار للمدير بس.');
+        final it = await _item(a['item']);
+        if (it == null) return AgentResult.fail('مفيش صنف بالاسم ده في المنيو.');
+        final p = num0(a['price']);
+        if (p <= 0) return AgentResult.fail('السعر لازم يكون أكبر من صفر.');
+        await Db.update('items', {'price': p}, 'id=?', ['${it['id']}'], rowId: '${it['id']}');
+        return AgentResult(true, 'سعر ${it['name']} بقى ${money(p)}.', {'item': '${it['name']}', 'price': p});
+      },
+    ),
+    AgentTool(
+      name: 'list_customers',
+      label: 'العملاء',
+      permissions: const ['view_pos'],
+      description: 'آخر عملاء الكافيه وأرقامهم.',
+      run: (_) async {
+        final r = await Db.q('SELECT customer_name, phone FROM customers ORDER BY created_at DESC LIMIT 12');
+        if (r.isEmpty) return AgentResult.fail('مفيش عملاء مسجلين لسه.');
+        final parts = r.map((e) {
+          final ph = '${e['phone'] ?? ''}'.trim();
+          return ph.isEmpty ? '${e['customer_name']}' : '${e['customer_name']} ($ph)';
+        }).join('، ');
+        return AgentResult(true, 'العملاء: $parts.', {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'add_customer',
+      label: 'إضافة عميل',
+      permissions: const ['view_pos'],
+      needsConfirm: true,
+      description: 'يضيف عميل جديد بالاسم.',
+      params: const {'name': 'text'},
+      run: (a) async {
+        final name = '${a['name'] ?? ''}'.trim();
+        if (name.isEmpty) return AgentResult.fail('محتاج اسم العميل.');
+        final there = await Db.one('SELECT * FROM customers WHERE customer_name=?', [name]);
+        if (there != null) return AgentResult.fail('العميل $name موجود بالفعل.');
+        await Db.insert('customers', {'id': newId('cus_'), 'customer_name': name, 'phone': '', 'created_at': ts(DateTime.now())});
+        return AgentResult(true, 'ضفت العميل $name.', {'name': name});
+      },
+    ),
+    AgentTool(
+      name: 'list_suppliers',
+      label: 'الموردين',
+      permissions: const ['view_suppliers'],
+      description: 'الموردين اللي عندك.',
+      run: (_) async {
+        final r = await Db.q('SELECT name, phone FROM suppliers ORDER BY name');
+        if (r.isEmpty) return AgentResult.fail('مفيش موردين مسجلين.');
+        return AgentResult(true, 'الموردين: ${r.take(15).map((e) => '${e['name']}').join('، ')}.', {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'supplier_balance',
+      label: 'رصيد مورد',
+      permissions: const ['view_suppliers'],
+      description: 'المتبقي لمورد معين: إجمالي فواتيره ناقص المدفوع.',
+      params: const {'supplier': 'text'},
+      run: (a) async {
+        final sp = await _supplier(a['supplier']);
+        if (sp == null) return AgentResult.fail('مفيش مورد بالاسم ده.');
+        final r = await Db.one(
+            'SELECT COALESCE(SUM(total_amount),0) t, COALESCE(SUM(paid_amount),0) p, COUNT(*) c FROM supplier_invoices WHERE supplier_id=?',
+            ['${sp['id']}']);
+        final total = num0(r?['t']), paid = num0(r?['p']);
+        final due = total - paid;
+        return AgentResult(true, '${sp['name']}: فواتير ${money(total)}، مدفوع ${money(paid)}، الباقي ${money(due)} في ${int0(r?['c'])} فاتورة.',
+            {'total': total, 'paid': paid, 'due': due});
+      },
+    ),
+    AgentTool(
+      name: 'unpaid_invoices',
+      label: 'فواتير عليها باقي',
+      permissions: const ['view_suppliers'],
+      description: 'فواتير الموردين اللي لسه عليها باقي.',
+      run: (_) async {
+        final r = await Db.q(
+            'SELECT (SELECT name FROM suppliers s WHERE s.id=i.supplier_id) n, i.total_amount-i.paid_amount d FROM supplier_invoices i WHERE i.total_amount > i.paid_amount ORDER BY d DESC LIMIT 10');
+        if (r.isEmpty) return AgentResult(true, 'مفيش فواتير عليها باقي.');
+        return AgentResult(true, 'عليها باقي: ${r.map((e) => '${e['n']} ${money(num0(e['d']))}').join('، ')}.', {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'treasury_today',
+      label: 'الخزنة النهاردة',
+      permissions: const ['view_treasury'],
+      description: 'مصروفات الخزنة الرئيسية النهاردة.',
+      run: (_) async {
+        final r = await Db.one('SELECT COALESCE(SUM(amount),0) t, COUNT(*) c FROM admin_expenses WHERE business_date=?', [bizDate()]);
+        return AgentResult(true, 'الخزنة النهاردة: ${money(num0(r?['t']))} في ${int0(r?['c'])} حركة.', {'total': num0(r?['t'])});
+      },
+    ),
+    AgentTool(
+      name: 'treasury_add',
+      label: 'مصروف من الخزنة',
+      permissions: const ['view_treasury'],
+      needsConfirm: true,
+      description: 'يسجل مصروف إداري من الخزنة الرئيسية.',
+      params: const {'description': 'text', 'amount': 'number'},
+      run: (a) async {
+        final desc = '${a['description'] ?? ''}'.trim();
+        final amt = num0(a['amount']);
+        if (desc.isEmpty || amt <= 0) return AgentResult.fail('محتاج وصف المصروف والمبلغ.');
+        final now = DateTime.now();
+        await Db.insert('admin_expenses', {
+          'id': newId('adm_'),
+          'amount': amt,
+          'description': desc,
+          'date': ts(now),
+          'shift_id': Session.shiftId,
+          'month': two(now.month),
+          'year': '${now.year}',
+          'business_date': bizDate(now),
+        });
+        return AgentResult(true, 'سجلت مصروف $desc بمبلغ ${money(amt)} من الخزنة.', {'amount': amt});
+      },
+    ),
+    AgentTool(
+      name: 'stock_of',
+      label: 'رصيد خامة',
+      permissions: const ['view_inventory'],
+      description: 'رصيد خامة في المخزون بالاسم.',
+      params: const {'item': 'text'},
+      run: (a) async {
+        final m = await _raw(a['item']);
+        if (m == null) return AgentResult.fail('مفيش خامة بالاسم ده في المخزون.');
+        return AgentResult(true, '${m['name']}: ${num0(m['stock'])} ${m['unit'] ?? ''} (الحد الأدنى ${num0(m['min_stock'])}).',
+            {'stock': num0(m['stock'])});
+      },
+    ),
+    AgentTool(
+      name: 'expenses_list',
+      label: 'مصاريف النهاردة',
+      permissions: const ['view_expenses', 'view_reports'],
+      description: 'مصاريف النهاردة بالتفصيل.',
+      run: (_) async {
+        final r = await Db.q('SELECT description, amount FROM expenses WHERE business_date=? ORDER BY id DESC LIMIT 12', [bizDate()]);
+        if (r.isEmpty) return AgentResult(true, 'مفيش مصاريف النهاردة.');
+        return AgentResult(true, 'مصاريف النهاردة: ${r.map((e) => '${e['description']} ${money(num0(e['amount']))}').join('، ')}.',
+            {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'open_rentals',
+      label: 'الإيجارات المفتوحة',
+      permissions: const ['view_pos'],
+      description: 'الطاولات المؤجرة الشغالة دلوقتي.',
+      run: (_) async {
+        final r = await Db.q(
+            "SELECT (SELECT name FROM tables_config t WHERE t.id=r.table_id) n, r.start_time, r.price FROM rental_tables r WHERE r.status='active'");
+        if (r.isEmpty) return AgentResult(true, 'مفيش إيجارات مفتوحة.');
+        return AgentResult(true, 'الإيجارات: ${r.map((e) => '${e['n']} ${money(num0(e['price']))}').join('، ')}.', {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'list_users',
+      label: 'المستخدمين',
+      permissions: const ['manage_users'],
+      description: 'مستخدمين التطبيق وأدوارهم.',
+      run: (_) async {
+        final r = await Db.q('SELECT display_name, username, role FROM users ORDER BY role, display_name');
+        if (r.isEmpty) return AgentResult.fail('مفيش مستخدمين.');
+        return AgentResult(true, 'المستخدمين: ${r.map((e) => '${e['display_name'] ?? e['username']} (${e['role']})').join('، ')}.',
+            {'count': r.length});
       },
     ),
   ];
