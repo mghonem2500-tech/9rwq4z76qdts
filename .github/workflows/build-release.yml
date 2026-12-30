@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: cafe-cashier-1-0-10
+  group: cafe-cashier-1-0-11
   cancel-in-progress: false
 
 jobs:
@@ -50,15 +50,15 @@ jobs:
             exit 1
           fi
           flutter pub get
-          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart test/assistant_tables_test.dart test/settings_key_sync_test.dart test/queue_test.dart test/backup_test.dart test/agent_tools_test.dart
+          flutter test test/incremental_sync_test.dart test/firstrun_test.dart test/recipe_sync_test.dart test/update_releases_test.dart test/update_prompt_test.dart test/assistant_tables_test.dart test/settings_key_sync_test.dart test/queue_test.dart test/backup_test.dart test/agent_tools_test.dart test/agent_llm_test.dart
           flutter build apk --release --dart-define="SUPABASE_KEY=$CAFE_PUBLISHABLE" --dart-define="UPDATE_REPO=${{ github.repository }}"
-          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000010_public.apk
+          cp build/app/outputs/flutter-apk/app-release.apk cafe_cashier_update_v1000011_public.apk
 
       - name: Upload the candidate APK for smoke testing
         uses: actions/upload-artifact@v4
         with:
-          name: cafe-cashier-1.0.10-candidate
-          path: cafe_cashier_update_v1000010_public.apk
+          name: cafe-cashier-1.0.11-candidate
+          path: cafe_cashier_update_v1000011_public.apk
           if-no-files-found: error
 
       - name: Build a test-only APK running behind a published version
@@ -79,8 +79,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create v1.0.10 cafe_cashier_update_v1000010_public.apk \
-            --target "$GITHUB_SHA" --title 'v1.0.10' --notes 'القهوجي بقى له أدوات حقيقية: كل حركة في البرنامج أداة بتتحقق من الداتا وبتشيك نفس صلاحية الشاشة، وشاشة تفاصيل تقولك فهم إيه واشتغل إيه وصلاحية إيه.' \
+          gh release create v1.0.11 cafe_cashier_update_v1000011_public.apk \
+            --target "$GITHUB_SHA" --title 'v1.0.11' --notes 'القهوجي بقى يفهم من الموديل وبيستخدم الأدوات بنفسه: بيرد وهو بيكتب (streaming)، بيقرأ الأرقام من الداتا الحقيقية، وأي عملية بتغير حاجة بتوقف على تأكيدك. والقواعد المحلية شغالة زي ما هي، وأوفلاين = القواعد بس.' \
             --draft --prerelease --latest=false
 
   android:
@@ -99,7 +99,7 @@ jobs:
       - name: Download the exact publishable candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: cafe-cashier-1.0.10-candidate
+          name: cafe-cashier-1.0.11-candidate
       - name: Verify signed bytes and prepare Android emulator
         run: |
           aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -Vr | head -n 1)
@@ -144,8 +144,8 @@ jobs:
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
           adb install old-1.0.3.apk
-          adb install -r cafe_cashier_update_v1000010_public.apk
-          adb shell dumpsys package com.cafe.cafe_cashier | grep 'versionName=1.0.10'
+          adb install -r cafe_cashier_update_v1000011_public.apk
+          adb shell dumpsys package com.cafe.cafe_cashier | grep 'versionName=1.0.11'
           adb uninstall com.cafe.cafe_cashier
           adb install cafe_update_smoke_only.apk
           adb shell pm clear com.cafe.cafe_cashier

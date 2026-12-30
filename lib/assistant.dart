@@ -7,6 +7,7 @@ import 'home.dart';
 import 'assistant_ai.dart';
 import 'agent_tools.dart';
 import 'agent_inspector.dart';
+import 'agent_llm.dart';
 import 'main.dart';
 import 'tables.dart';
 
@@ -638,7 +639,7 @@ class _AssistantBubbleState extends State<AssistantBubble> with SingleTickerProv
 }
 
 class _Msg {
-  final String text;
+  String text;
   final bool mine;
   final List<(String, VoidCallback)> actions;
   _Msg(this.text, this.mine, [this.actions = const []]);
@@ -662,6 +663,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
   int learnPct = 0, learnPhrases = 0, learnLocal = 0, learnTotal = 0;
   ParsedCommand? pending;
   AgentTurn? lastTurn;
+  AgentChat? _chat;
+  AgentChat get chat => _chat ??= AgentChat();
 
   @override
   void initState() {
@@ -956,6 +959,87 @@ class _AssistantSheetState extends State<AssistantSheet> {
     say('معلش يا ${Session.name}، العملية دي محتاجة صلاحية «$label». كلم المدير يفعّلها لك.', keys: []);
   }
 
+  /// The model turn: it streams into the chat as it arrives, runs the read-only tools
+  /// itself, and stops at any tool that changes data until the user says تأكيد.
+  Future<bool> toolTurn(String t) async {
+    final c = chat;
+    var streamed = false;
+    var idx = -1;
+    LlmTurn? turn;
+    try {
+      turn = await c.ask(t, onText: (soFar) {
+        if (!mounted) return;
+        if (!streamed) {
+          streamed = true;
+          idx = msgs.length;
+          add(_Msg(soFar, false));
+        } else if (idx >= 0 && idx < msgs.length) {
+          setState(() => msgs[idx].text = soFar);
+        }
+      });
+    } catch (_) {
+      return false;
+    }
+    if (turn == null) return false;
+    if (turn.text.trim().isEmpty && turn.steps.isEmpty && turn.proposal == null) return false;
+    _showTurn(t, turn, streamed: streamed, idx: idx);
+    return true;
+  }
+
+  /// Puts a model turn in the chat: the sentence, the tools it ran, and the card that
+  /// asks for a yes before anything changes.
+  void _showTurn(String t, LlmTurn turn, {bool streamed = false, int idx = -1}) {
+    final rec = lastTurn ?? AgentTurn(t, 'القهوجي');
+    for (final s in turn.steps) {
+      if (!rec.steps.contains(s)) rec.steps.add(s);
+    }
+    lastTurn = rec;
+    final text = turn.text.trim();
+    if (streamed && idx >= 0 && idx < msgs.length) {
+      if (text.isNotEmpty) setState(() => msgs[idx].text = text);
+    } else if (text.isNotEmpty) {
+      add(_Msg(text, false));
+    }
+    if (text.isNotEmpty && voiceReply) Voice.say(text);
+    final p = turn.proposal;
+    if (p != null) {
+      add(_Msg(p.line, false, [
+        ('تأكيد', () => _confirmTool()),
+        ('إلغاء', () => _cancelTool()),
+      ]));
+    } else if (rec.steps.isNotEmpty) {
+      add(_Msg('شفت ${rec.steps.length} أداة', false, [('التفاصيل', () => AgentInspectorSheet.show(context, rec))]));
+    }
+  }
+
+  Future<void> _confirmTool() async {
+    final c = chat;
+    if (c.pending == null) return;
+    var streamed = false;
+    var idx = -1;
+    LlmTurn? turn;
+    try {
+      turn = await c.confirm(onText: (soFar) {
+        if (!mounted) return;
+        if (!streamed) {
+          streamed = true;
+          idx = msgs.length;
+          add(_Msg(soFar, false));
+        } else if (idx >= 0 && idx < msgs.length) {
+          setState(() => msgs[idx].text = soFar);
+        }
+      });
+    } catch (_) {}
+    if (turn != null && (turn.text.trim().isNotEmpty || turn.steps.isNotEmpty)) {
+      _showTurn('', turn, streamed: streamed, idx: idx);
+    }
+  }
+
+  void _cancelTool() {
+    chat.cancel();
+    say('تمام، لغيتها.', keys: ['cancelled']);
+  }
+
   Future<void> handle(String t) async {
     final n = norm(t);
     // follow-up: pending order waiting for a table
@@ -1019,7 +1103,10 @@ class _AssistantSheetState extends State<AssistantSheet> {
           if (!inScope(t, items, tables)) {
             return say('ده خارج اختصاصي يا معلم. أنا مساعد الكاشير بس: الطاولات والطلبات والمنيو والمخزون والمبيعات.', keys: ['out_of_scope']);
           }
-          // 3) ask the AI, and remember the answer so the next time is local
+          // 3) the model decides and calls the real tools; anything it cannot
+          //    answer stays on the old JSON-intent path below.
+          if (await toolTurn(t)) return;
+          // 4) ask the AI, and remember the answer so the next time is local
           final ai = await aiCommand(t);
           if (ai != null) {
             cmd = ai;
