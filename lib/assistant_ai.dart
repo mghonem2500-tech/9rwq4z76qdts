@@ -597,8 +597,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   List<Map<String, Object?>> aliases = [];
   List<String> voices = [];
   String voice = 'tts';
-  bool loaded = false, hide = true, testing = false, testOk = false;
+  bool loaded = false, hide = true, testing = false, testOk = false, saving = false;
   String testMsg = '';
+  String savedKey = ''; // what is actually stored, so the test never lies about which key it used
   int learned = 0, learnPct = 0;
 
   @override
@@ -610,6 +611,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   Future<void> refresh() async {
     cfg = await AiConfig.load();
     key.text = cfg.key;
+    savedKey = cfg.key.trim();
     aliases = await loadAliases();
     final st = await learningStats();
     learned = st['phrases'] ?? 0;
@@ -650,14 +652,54 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     }
   }
 
+  static String maskKey(String k) {
+    final t = k.trim();
+    if (t.length <= 10) return t.isEmpty ? '(فاضي)' : t;
+    return '${t.substring(0, 6)}…${t.substring(t.length - 4)}';
+  }
+
+  /// Saves what is typed, whatever it turns out to be: a wrong key still gets saved so
+  /// nothing he pasted is lost. Saving never depends on the connection test.
+  Future<void> saveKey() async {
+    setState(() {
+      saving = true;
+      testMsg = '';
+    });
+    cfg.key = key.text.trim();
+    await cfg.save();
+    if (!mounted) return;
+    setState(() {
+      saving = false;
+      savedKey = cfg.key;
+      testOk = cfg.key.isNotEmpty;
+      testMsg = cfg.key.isEmpty
+          ? 'المفتاح فاضي. الصق المفتاح واضغط «حفظ المفتاح» تاني.'
+          : 'اتحفظ المفتاح (${maskKey(cfg.key)}) والموديل ${cfg.familyLabel}. دلوقتي اضغط «فحص الاتصال» عشان نتأكد إنه شغال.';
+    });
+    toast(context, cfg.key.isEmpty ? 'المفتاح فاضي' : 'اتحفظ المفتاح', ok: cfg.key.isNotEmpty);
+  }
+
+  /// Tests the SAVED key against the chosen model, and says plainly when the box holds
+  /// something that has not been saved yet.
   Future<void> checkConnection() async {
+    final typed = key.text.trim();
+    final fresh = await AiConfig.load();
+    final saved = fresh.key.trim();
+    if (saved.isEmpty) {
+      setState(() {
+        testOk = false;
+        testMsg = 'مفيش مفتاح محفوظ. اكتب المفتاح واضغط «حفظ المفتاح» الأول، وبعدها افحص.';
+      });
+      return;
+    }
+    final unsaved = typed.isNotEmpty && typed != saved;
+    final note = unsaved ? 'بفحص المفتاح المحفوظ (${maskKey(saved)}) — اللي في الخانة لسه متحفظش.\n' : '';
     setState(() {
       testing = true;
       testMsg = '';
     });
-    final (ok, msg) = await testAiConnection(key.text, cfg.family);
-    final id = ok ? await resolveModel(key.text, cfg.family) : null;
-    cfg.key = key.text.trim();
+    final (ok, msg) = await testAiConnection(saved, cfg.family);
+    final id = ok ? await resolveModel(saved, cfg.family) : null;
     if (id != null) cfg.resolved = id;
     if (ok) cfg.on = true;
     await cfg.save();
@@ -665,9 +707,10 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     setState(() {
       testing = false;
       testOk = ok;
-      testMsg = ok
-          ? 'تمام! المفتاح شغال مع ${cfg.familyLabel}.\nالموديل اللي وصل له: ${cfg.resolved}\nالقهوجي شغال بيه دلوقتي.'
-          : msg;
+      testMsg = note +
+          (ok
+              ? 'تمام! المفتاح شغال مع ${cfg.familyLabel}.\nالموديل اللي وصل له: ${cfg.resolved}\nالقهوجي شغال بيه دلوقتي.'
+              : msg);
     });
     toast(context, ok ? 'تمام! الاتصال نجح' : 'الاتصال فشل', ok: ok);
   }
@@ -734,6 +777,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
             testMsg = '';
           });
           await putSetting('ai_family', cfg.family);
+          await cfg.save();
         },
       ),
       const SizedBox(height: 6),
@@ -797,18 +841,29 @@ class _AssistantSettingsState extends State<AssistantSettings> {
         ),
       ]),
       const SizedBox(height: 8),
-      SizedBox(
-        width: double.infinity,
-        child: FilledButton.icon(
-          onPressed: testing ? null : checkConnection,
-          icon: testing
-              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-              : const Icon(Icons.wifi_tethering, size: 18),
-          label: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(testing ? 'بيفحص ${cfg.familyLabel}...' : '٣. فحص اتصال - ${cfg.familyLabel}')),
+      Row(children: [
+        Expanded(
+          child: FilledButton.icon(
+            onPressed: saving || testing ? null : saveKey,
+            icon: saving
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.save_outlined, size: 18),
+            label: const FittedBox(fit: BoxFit.scaleDown, child: Text('حفظ المفتاح')),
+          ),
         ),
-      ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: OutlinedButton.icon(
+            onPressed: saving || testing ? null : checkConnection,
+            icon: testing
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.wifi_tethering, size: 18),
+            label: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(testing ? 'بيفحص ${cfg.familyLabel}...' : 'فحص الاتصال')),
+          ),
+        ),
+      ]),
       const SizedBox(height: 8),
       if (testMsg.isNotEmpty)
         Container(
@@ -831,7 +886,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
           ]),
         ),
       const SizedBox(height: 6),
-      const Text('الفحص بيجرب المفتاح بنداء حقيقي ويقولك اسم الموديل اللي وصل له. المفتاح بيتحفظ على الموبايل ده بس، ومش بيتزامن ومش جوه التطبيق.',
+      const Text('«حفظ المفتاح» بيحفظ اللي كتبته والموديل المختار حتى لو المفتاح غلط، و«فحص الاتصال» بيجرب المفتاح المحفوظ بنداء حقيقي ويقولك رد جوجل بنصه واسم الموديل اللي وصل له. المفتاح بيتحفظ على الموبايل ده بس، ومش بيتزامن ومش جوه التطبيق.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
       const SizedBox(height: 8),
       Row(children: [
