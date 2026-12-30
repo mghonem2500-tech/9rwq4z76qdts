@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'agent_tools.dart';
-import 'assistant_ai.dart' show AiConfig, googleError, resolveModel;
+import 'assistant_ai.dart' show AgentFail, AiConfig, classifyFailure, failureMessage, googleError, resolveModel;
 import 'core.dart';
 import 'home.dart' show Prefs;
 import 'main.dart' show can;
@@ -293,10 +293,18 @@ class AgentChat {
         continue;
       }
       var spoke = false;
-      final turn = await _loop(cfg, fam, id, (soFar) {
+      LlmTurn? turn = await _loop(cfg, fam, id, (soFar) {
         spoke = true;
         onText?.call(soFar);
       });
+      // A busy model (503 / high demand) is worth one more try before giving up on it.
+      if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        turn = await _loop(cfg, fam, id, (soFar) {
+          spoke = true;
+          onText?.call(soFar);
+        });
+      }
       if (turn != null) {
         activeFamily = fam;
         return fam == chosen ? turn : LlmTurn(turn.text, turn.steps, turn.proposal, labelOf(fam));
@@ -323,9 +331,11 @@ class AgentChat {
   /// model that is gone is fixed by him in a minute, and the app must not sit out.
   Future<void> markFailed(AiConfig cfg, String family, String why) async {
     final now = DateTime.now().toUtc();
-    final quota = isQuotaFailure(why);
-    final code = statusIn(why);
-    final rest = quota || code == null || code >= 500;
+    final kind = classifyFailure(why);
+    final quota = kind == AgentFail.quota;
+    // busy / no-network are temporary; a wrong key or a missing model is fixed by him in a
+    // minute, so those do not sit out at all.
+    final rest = quota || kind == AgentFail.busy || kind == AgentFail.network || kind == AgentFail.other;
     final until = quota
         ? DateTime.utc(now.year, now.month, now.day).add(const Duration(days: 1))
         : now.add(const Duration(minutes: 5));
@@ -335,7 +345,7 @@ class AgentChat {
         'model': '',
         'at': '${two(now.toLocal().day)}/${two(now.toLocal().month)} ${two(now.toLocal().hour)}:${two(now.toLocal().minute)}',
         'msg': why,
-        'reason': quota ? 'quota' : 'error',
+        'reason': kind.name,
         'rest_until': rest ? until.toIso8601String() : '',
       });
     } catch (_) {}

@@ -1139,9 +1139,9 @@ class _AssistantSheetState extends State<AssistantSheet> {
     }
     final why = chat.lastError;
     chat.lastError = null;
-    say(why == null
-        ? 'مش قادر أفهم الطلب دلوقتي. جرّب صيغة تانية.'
-        : 'جوجل مردتش على الطلب: $why', keys: ['not_understood']);
+    // No "the app could not understand" line any more: either the model answered, or the
+    // honest reason. A busy model is said to be busy, never blamed on the key.
+    say(why == null ? 'مفيش رد من الموديل دلوقتي. جرّب تاني بعد شوية.' : failureMessage(why), keys: ['not_understood']);
   }
 
   /// Not understood: ask which item he means, and remember the answer as an alias.

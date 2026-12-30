@@ -290,6 +290,65 @@ class AiConfig {
   String get familyLabel => family == 'gemma4' ? 'Gemma 4' : 'Gemini Flash';
 }
 
+/// What actually went wrong, because a busy model is not a rejected key.
+enum AgentFail { busy, quota, auth, notFound, network, other }
+
+AgentFail classifyFailure(String why) {
+  final w = why.toLowerCase();
+  final code = RegExp(r'http (\d{3})').firstMatch(w);
+  final status = code == null ? null : int.tryParse(code.group(1)!);
+  if (status == 429 || w.contains('resource_exhausted') || w.contains('resource exhausted') || w.contains('quota') || w.contains('rate limit')) {
+    return AgentFail.quota;
+  }
+  if (status == 401 || status == 403 || w.contains('api key not valid') || w.contains('permission_denied') || w.contains('unauthenticated') || w.contains('api_key_invalid')) {
+    return AgentFail.auth;
+  }
+  if (status == 404 || w.contains('not found') || w.contains('not supported')) return AgentFail.notFound;
+  if (status == 503 || status == 502 || status == 500 || status == 504 || w.contains('high demand') || w.contains('overload') || w.contains('unavailable') || w.contains('try again')) {
+    return AgentFail.busy;
+  }
+  if (status == null || w.contains('socket') || w.contains('connection') || w.contains('timeout') || w.contains('network') || w.contains('مش قادر أوصل')) {
+    return AgentFail.network;
+  }
+  return AgentFail.other;
+}
+
+/// One short Arabic line for each case, worded for what it is.
+String failureMessage(String why) {
+  switch (classifyFailure(why)) {
+    case AgentFail.busy:
+      return 'الموديل مشغول دلوقتي عند جوجل (high demand). جرّب بعد شوية.';
+    case AgentFail.quota:
+      return 'ليمت المفتاح خلص. بيرجع تاني يوم بتوقيت UTC، أو استخدم الموديل التاني.';
+    case AgentFail.auth:
+      return 'المفتاح مرفوض من جوجل. افتح إعدادات القهوجي واتأكد منه.';
+    case AgentFail.notFound:
+      return 'الموديل ده مش متاح على المفتاح ده. التطبيق هيجرب موديل تاني.';
+    case AgentFail.network:
+      return 'مفيش نت أو جوجل مش متاحة دلوقتي.';
+    case AgentFail.other:
+      return why;
+  }
+}
+
+/// The short word for the section chip.
+String failLabel(AgentFail f) {
+  switch (f) {
+    case AgentFail.busy:
+      return 'مشغول';
+    case AgentFail.quota:
+      return 'الليمت خلص';
+    case AgentFail.auth:
+      return 'المفتاح مرفوض';
+    case AgentFail.notFound:
+      return 'الموديل مش موجود';
+    case AgentFail.network:
+      return 'مفيش نت';
+    case AgentFail.other:
+      return 'مش شغال';
+  }
+}
+
 /// Google's own words for a failed call, so the screen can show the real reason
 /// instead of a guess. Falls back to the raw body when it is not the usual error shape.
 String googleError(String body, int code) {
@@ -409,7 +468,7 @@ Future<(bool, String)> testAiConnection(String key, String family) async {
   if (id == null) {
     final all = await listModels(key);
     if (all.isEmpty) {
-      return (false, 'المفتاح مرفوض من جوجل أو مفيش نت. اتأكد إن المفتاح من aistudio.google.com/apikey.');
+      return (false, 'مش قادر أجيب قائمة الموديلات: إما مفيش نت أو جوجل مش متاحة. جرّب تاني بعد شوية، ولو استمر افتح aistudio.google.com/apikey واتأكد من المفتاح.');
     }
     final flashy = [for (final n in all) if (n.contains('flash')) n].take(4).join('، ');
     return (
@@ -429,7 +488,8 @@ Future<(bool, String)> testAiConnection(String key, String family) async {
     final res = await r.close().timeout(const Duration(seconds: 25));
     final body = await res.transform(utf8.decoder).join();
     if (res.statusCode >= 300) {
-      return (false, 'جوجل رفضت الطلب على $id: ${googleError(body, res.statusCode)}');
+      final why = googleError(body, res.statusCode);
+      return (false, '${failureMessage(why)}\nجوجل: $why');
     }
     return (true, 'تمام! اتوصلنا بـ $id');
   } catch (e) {
@@ -794,10 +854,21 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     final ok = st['ok'] == true;
     final model = '${st['model'] ?? ''}';
     final at = '${st['at'] ?? ''}';
+    final reasonName = '${st['reason'] ?? ''}';
+    final kind = AgentFail.values.firstWhere((e) => e.name == reasonName, orElse: () => AgentFail.other);
+    final rest = '${st['rest_until'] ?? ''}';
+    String restText() {
+      final t = DateTime.tryParse(rest);
+      if (t == null || !t.isAfter(DateTime.now().toUtc())) return '';
+      final l = t.toLocal();
+      return ' · بيرتاح لحد ${two(l.day)}/${two(l.month)} ${two(l.hour)}:${two(l.minute)}';
+    }
+
     final bits = <String>[
-      ok ? 'شغال' : 'مش شغال',
+      ok ? 'شغال' : failLabel(kind),
       if (model.isNotEmpty) model,
       if (at.isNotEmpty) 'آخر فحص $at',
+      if (!ok) restText(),
     ];
     return bits.join(' · ');
   }
@@ -828,9 +899,18 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     final hasStatus = st.isNotEmpty;
     final ok = st['ok'] == true;
     final live = cfg.family == fam;
+    final reasonName = '${st['reason'] ?? ''}';
+    final kind = AgentFail.values.firstWhere((e) => e.name == reasonName, orElse: () => AgentFail.other);
+    // A busy model is not a dead key: each case gets its own word and its own colour.
     final chip = !hasStatus
         ? const Color(0xFF6B6B6B)
-        : (ok ? const Color(0xFF2E7D46) : const Color(0xFF9B3A32));
+        : ok
+            ? const Color(0xFF2E7D46)
+            : kind == AgentFail.busy || kind == AgentFail.quota
+                ? const Color(0xFFB07A1E)
+                : kind == AgentFail.network
+                    ? const Color(0xFF5A5A5A)
+                    : const Color(0xFF9B3A32);
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -848,13 +928,14 @@ class _AssistantSettingsState extends State<AssistantSettings> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(color: const Color(0x33D4AF37), borderRadius: BorderRadius.circular(20)),
-              child: const Text('المستخدم دلوقتي', style: TextStyle(fontSize: 9.5, color: Color(0xFFD4AF37))),
+              child: Text(live && hasStatus && !ok ? 'المستخدم دلوقتي · واقع' : 'المستخدم دلوقتي',
+                  style: const TextStyle(fontSize: 9.5, color: Color(0xFFD4AF37))),
             ),
           const Spacer(),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
             decoration: BoxDecoration(color: chip, borderRadius: BorderRadius.circular(20)),
-            child: Text(hasStatus ? (ok ? 'شغال' : 'مش شغال') : 'لسه متجربش',
+            child: Text(hasStatus ? (ok ? 'شغال' : failLabel(kind)) : 'لسه متجربش',
                 style: const TextStyle(fontSize: 10, color: Colors.white, fontWeight: FontWeight.bold)),
           ),
         ]),
@@ -946,6 +1027,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
           'model': id ?? '',
           'at': at,
           'msg': ok ? 'اتوصلنا بـ ${id ?? ''}' : msg,
+          'reason': ok ? '' : classifyFailure(msg).name,
         });
     if (!mounted) return;
     setState(() {
@@ -954,7 +1036,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       secMsg[fam] = note +
           (ok
               ? 'تمام! ${sectionTitle(fam)} شغال.\nالموديل: ${id ?? cfg.resolvedFor(fam)}\nآخر فحص: $at'
-              : msg);
+              : '${failureMessage(msg)}\nجوجل: $msg');
     });
     toast(context, ok ? '${sectionTitle(fam)}: الاتصال نجح' : '${sectionTitle(fam)}: الاتصال فشل', ok: ok);
   }

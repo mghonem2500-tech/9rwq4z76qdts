@@ -2,7 +2,8 @@ import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'package:cafe_cashier/agent_llm.dart';
 import 'package:cafe_cashier/agent_tools.dart';
-import 'package:cafe_cashier/assistant_ai.dart' show AiConfig, googleError, pickFlash, pickGemma;
+import 'package:cafe_cashier/assistant_ai.dart'
+    show AiConfig, classifyFailure, failureMessage, googleError, pickFlash, pickGemma;
 import 'package:cafe_cashier/home.dart' show Prefs;
 import 'package:cafe_cashier/pages3.dart' show putSetting;
 import 'package:cafe_cashier/core.dart';
@@ -290,5 +291,81 @@ void main() {
     expect(turn!.proposal, isNotNull, reason: 'the model cannot write on its own');
     expect(turn.proposal!.tool, 'add_items');
     expect(await Db.q('SELECT * FROM orders'), isEmpty, reason: 'nothing is written before the user taps');
+  });
+
+  test('a busy model is retried once and then answers', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    var calls = 0;
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      calls++;
+      if (calls == 1) {
+        chat.lastError = 'The model is overloaded. Please try again later. (HTTP 503)';
+        return AgentRound.fail();
+      }
+      return AgentRound(text: 'تمام');
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull, reason: 'one retry must save a busy model');
+    expect(turn!.answeredBy, null, reason: 'the chosen model answered after the retry');
+    expect(calls, 2);
+  });
+
+  test('busy on the chosen model hands over to the other one', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('flash')) {
+        chat.lastError = 'This model is currently experiencing high demand. (HTTP 503)';
+        return AgentRound.fail();
+      }
+      return AgentRound(text: 'ماشي يا معلمي');
+    });
+    final turn = await chat.ask('المبيعات النهاردة كام');
+    expect(turn, isNotNull);
+    expect(turn!.answeredBy, 'Gemma 4');
+    expect(turn.text, 'ماشي يا معلمي');
+  });
+
+  test('both busy says busy, not a rejected key', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      chat.lastError = 'This model is currently experiencing high demand. (HTTP 503)';
+      return AgentRound.fail();
+    });
+    final turn = await chat.ask('كاش الدرج');
+    expect(turn, null);
+    final msg = failureMessage('${chat.lastError}');
+    expect(msg.contains('مشغول'), isTrue, reason: 'a busy model must be called busy');
+    expect(msg.contains('المفتاح'), isFalse, reason: 'a busy model is never blamed on the key');
+    expect(classifyFailure('${chat.lastError}').name, 'busy');
+  });
+
+  test('a rejected key says so, and only then', () {
+    const bad = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+    expect(classifyFailure(bad).name, 'auth');
+    expect(failureMessage(bad).contains('المفتاح مرفوض'), isTrue);
+    expect(classifyFailure('RESOURCE_EXHAUSTED: quota exceeded (HTTP 429)').name, 'quota');
+    expect(classifyFailure('model is overloaded (HTTP 503)').name, 'busy');
+    expect(classifyFailure('مش قادر أوصل بجوجل. اتأكد من النت.').name, 'network');
   });
 }
