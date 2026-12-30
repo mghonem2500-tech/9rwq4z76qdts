@@ -1,0 +1,48 @@
+name: cafe-screenshots
+
+# Renders the القهوجي chat sheet and inspector from the real widget tree and uploads the
+# PNGs. This is a separate workflow on purpose: it never builds, signs or publishes an APK,
+# so a flaky screenshot can never block or delay a release.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: cafe-screenshots
+  cancel-in-progress: true
+
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          cache: true
+
+      - name: Show which Arabic-capable font the runner has
+        run: |
+          ls -l /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf || true
+          fc-list 2>/dev/null | grep -i -m 5 'dejavu\|noto\|arab' || true
+
+      - name: Render the sheets
+        run: |
+          flutter pub get
+          flutter test test/screenshots_test.dart --update-goldens
+
+      - name: Upload the renders
+        uses: actions/upload-artifact@v4
+        with:
+          name: cafe-agent-screenshots
+          path: test/goldens/*.png
+          if-no-files-found: error
