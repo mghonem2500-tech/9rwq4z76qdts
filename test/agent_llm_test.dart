@@ -368,4 +368,42 @@ void main() {
     expect(classifyFailure('model is overloaded (HTTP 503)').name, 'busy');
     expect(classifyFailure('مش قادر أوصل بجوجل. اتأكد من النت.').name, 'network');
   });
+
+  test('an order sentence sent while the chosen model is busy still gets a real answer', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_flash', 'gemini-3.8-flash');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    await Db.d.rawDelete('DELETE FROM orders');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('flash')) {
+        chat.lastError = 'This model is currently experiencing high demand. (HTTP 503)';
+        return AgentRound.fail();
+      }
+      final call = {
+        'name': 'add_items',
+        'args': {
+          'table': '3',
+          'lines': [
+            {'item': 'قهوة', 'qty': 2}
+          ]
+        }
+      };
+      onText?.call('هضيف ٢ قهوة على ترابيزة ٣.');
+      return AgentRound(text: 'هضيف ٢ قهوة على ترابيزة ٣.', calls: [call], modelParts: [
+        {'functionCall': call}
+      ]);
+    });
+    final turn = await chat.ask('ضيف ٢ قهوة على ترابيزة ٣');
+    expect(turn, isNotNull, reason: 'the chat must fail over, not just the settings test');
+    expect(turn!.answeredBy, 'Gemma 4');
+    expect(turn.text, isNotEmpty);
+    expect(turn.proposal, isNotNull, reason: 'the order still stops at the confirm card');
+    expect(turn.proposal!.tool, 'add_items');
+    expect(await Db.q('SELECT * FROM orders'), isEmpty, reason: 'nothing is written before the tap');
+  });
 }

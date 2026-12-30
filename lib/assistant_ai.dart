@@ -476,27 +476,41 @@ Future<(bool, String)> testAiConnection(String key, String family) async {
       'المفتاح شغال بس مفيش موديل ${family == 'gemma4' ? 'Gemma' : 'Flash'} متاح عليه. اللي متاح: ${flashy.isEmpty ? all.take(4).join('، ') : flashy}'
     );
   }
-  final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-  try {
-    final r = await c.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
-    r.headers..set('x-goog-api-key', key.trim())..set('content-type', 'application/json');
-    r.add(utf8.encode(jsonEncode({
-      'contents': [
-        {'role': 'user', 'parts': [{'text': 'قول كلمة تمام بس'}]}
-      ]
-    })));
-    final res = await r.close().timeout(const Duration(seconds: 25));
-    final body = await res.transform(utf8.decoder).join();
-    if (res.statusCode >= 300) {
-      final why = googleError(body, res.statusCode);
-      return (false, '${failureMessage(why)}\nجوجل: $why');
+  // Same rule as the chat: a busy model gets one more try before the screen calls it down.
+  for (var attempt = 1; attempt <= 2; attempt++) {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final r = await c.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
+      r.headers..set('x-goog-api-key', key.trim())..set('content-type', 'application/json');
+      r.add(utf8.encode(jsonEncode({
+        'contents': [
+          {'role': 'user', 'parts': [{'text': 'قول كلمة تمام بس'}]}
+        ]
+      })));
+      final res = await r.close().timeout(const Duration(seconds: 25));
+      final body = await res.transform(utf8.decoder).join();
+      if (res.statusCode >= 300) {
+        final why = googleError(body, res.statusCode);
+        if (attempt == 1 && classifyFailure(why) == AgentFail.busy) {
+          c.close();
+          await Future<void>.delayed(const Duration(milliseconds: 1200));
+          continue;
+        }
+        return (false, '${failureMessage(why)}\nجوجل: $why');
+      }
+      return (true, 'تمام! اتوصلنا بـ $id');
+    } catch (e) {
+      if (attempt == 1) {
+        c.close();
+        await Future<void>.delayed(const Duration(milliseconds: 800));
+        continue;
+      }
+      return (false, 'مش قادر أوصل: $e');
+    } finally {
+      c.close();
     }
-    return (true, 'تمام! اتوصلنا بـ $id');
-  } catch (e) {
-    return (false, 'مش قادر أوصل: $e');
-  } finally {
-    c.close();
   }
+  return (false, 'مش قادر أوصل بجوجل.');
 }
 
 // ---------------- learned memory: AI teaches, the app remembers ----------------
