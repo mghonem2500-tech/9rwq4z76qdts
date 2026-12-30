@@ -281,6 +281,18 @@ class ParseCache {
 }
 
 /// Local Arabic (Egyptian) command parser. No cloud AI: matches product and table names from the local DB.
+/// True when the sentence tells the app to do something. A rule that only reports numbers
+/// must never answer a sentence that also asks for an action.
+bool _acts(String text) =>
+    RegExp(r'(ضيف|زود|اضف|أضف|شيل|امسح|الغي|احذف|اقفل|افتح|حط|غير|غيّر|عدل|عدّل|ظبط|اضبط|سجل|اصرف|ادفع|صرف|دفع|اعمل|احسب|ابدأ|ابدا|ابدء|ابدأ|وقف|ارسل|ابعت|علق|فك)')
+        .hasMatch(text);
+
+/// True when the sentence carries an item plus a quantity, which is an order no report
+/// rule may swallow.
+bool _orderish(String text) => RegExp(r'\d').hasMatch(text);
+
+/// NOT on القهوجي's path any more: the assistant is AI only. This parser survives for
+/// the tool layer's helpers and its own tests; nothing in the chat calls it.
 Future<ParsedCommand> parseCommand(String raw) async {
   var text = norm(raw);
   for (final al in await ParseCache.aliases()) {
@@ -433,12 +445,12 @@ Future<ParsedCommand> parseCommand(String raw) async {
   }
   // queries
   final yesterday = RegExp(r'(امبارح|امس|الامس)').hasMatch(text);
-  if (RegExp(r'(مصاريف|مصروف|المصاريف)').hasMatch(text) && !RegExp(r'(ضيف|سجل|احسب|اعمل)').hasMatch(text)) {
+  if (RegExp(r'(مصاريف|مصروف|المصاريف)').hasMatch(text) && !_acts(text)) {
     cmd.kind = 'query';
     cmd.query = yesterday ? 'expenses_y' : 'expenses';
     return cmd;
   }
-  if (RegExp(r'(رواتب|راتب|مرتب|مرتبات)').hasMatch(text) && !RegExp(r'(اصرف|ادفع|صرف|دفع)').hasMatch(text)) {
+  if (RegExp(r'(رواتب|راتب|مرتب|مرتبات)').hasMatch(text) && !_acts(text)) {
     cmd.kind = 'query';
     cmd.query = 'salary';
     return cmd;
@@ -448,7 +460,7 @@ Future<ParsedCommand> parseCommand(String raw) async {
     cmd.query = 'top';
     return cmd;
   }
-  if (RegExp(r'(ملخص|تقرير|احصائيات|ارقام)').hasMatch(text)) {
+  if (RegExp(r'(ملخص|تقرير|احصائيات|ارقام)').hasMatch(text) && !_acts(text) && !_orderish(text)) {
     cmd.kind = 'query';
     cmd.query = yesterday ? 'summary_y' : 'summary';
     return cmd;
@@ -458,12 +470,13 @@ Future<ParsedCommand> parseCommand(String raw) async {
     cmd.query = yesterday ? 'sales_y' : 'sales';
     return cmd;
   }
-  if (RegExp(r'(كاش الدرج|الدرج|فلوس الدرج)').hasMatch(text)) {
+  if (RegExp(r'(كاش الدرج|الدرج|فلوس الدرج)').hasMatch(text) && !_acts(text)) {
     cmd.kind = 'query';
     cmd.query = 'drawer';
     return cmd;
   }
-  if (RegExp(r'(نواقص|ناقص|مخزون|خلص)').hasMatch(text) && !RegExp(r'(هات|عايز)').hasMatch(text)) {
+  // "خلص ٢ قهوة" and "ناقص ١ شاي" are orders, not stock reports: a number means an action.
+  if (RegExp(r'(نواقص|ناقص|مخزون|خلص)').hasMatch(text) && !_acts(text) && !_orderish(text)) {
     cmd.kind = 'query';
     cmd.query = 'low';
     return cmd;
@@ -1107,136 +1120,28 @@ class _AssistantSheetState extends State<AssistantSheet> {
     say('تمام، لغيتها.', keys: ['cancelled']);
   }
 
+  /// القهوجي is AI only: every sentence goes to the model. Nothing is intercepted first.
+  /// The local rules are no longer on this path at all.
   Future<void> handle(String t) async {
-    final n = norm(t);
-    // follow-up: pending order waiting for a table
-    if (pending != null && pending!.table == null && pending!.kind == 'order') {
-      final c2 = await parseCommand(t);
-      if (c2.newTable) {
-        pending!.newTable = true;
-        pending!.newNumber = c2.newNumber;
-        if (c2.customer.isNotEmpty) pending!.customer = c2.customer;
-        return confirmOrder(pending!);
-      }
-      if (c2.table != null) {
-        pending!.table = c2.table;
-        if (c2.customer.isNotEmpty) pending!.customer = c2.customer;
-        return confirmOrder(pending!);
-      }
-      // a bare number answers "على أنهي طاولة؟"
-      final only = int.tryParse(n);
-      if (only != null) {
-        final tb = await _tableByNumber(only);
-        if (tb != null) {
-          pending!.table = tb;
-          return confirmOrder(pending!);
-        }
-      }
-      if (c2.customer.isNotEmpty) {
-        pending!.customer = c2.customer;
-        return confirmOrder(pending!);
-      }
-      // "ترابيزة جديدة" is not a table: ask again instead of inventing one
-      if (c2.askWhich) return askTable(pending!);
+    final cfg = await AiConfig.load();
+    if (Prefs.offline.value) {
+      return say('الأوفلاين شغال، والقهوجي محتاج نت. اقفل «تشغيل أوفلاين» من الإعدادات وأنا جاهز.',
+          keys: ['not_understood']);
     }
-    if (RegExp(r'^(لا|الغي|الغاء|كنسل|سيبك)').hasMatch(n)) {
-      pending = null;
-      return say('تمام، لغيت.', keys: ['cancelled']);
+    if (!cfg.ready) {
+      return say('القهوجي محتاج مفتاح جوجل شغال. افتح إعدادات القهوجي واحفظ المفتاح وافحص الاتصال.',
+          keys: ['not_understood']);
     }
-    // teach: "X يعني Y"
-    final teach = RegExp(r'(.+?)\s+(?:يعني|معناها|يعنى)\s+(.+)').firstMatch(t);
-    if (teach != null) return teachAlias(teach.group(1)!.trim(), teach.group(2)!.trim());
-
-    var cmd = await parseCommand(t);
-    var via = cmd.kind == 'unknown' ? 'none' : 'local';
-    // AI-first when he turned it on: the local rules only keep the sentences they fully resolved
-    // (a real table + real items). Everything else goes learned-store -> AI -> local fallback.
-    final localConfident = (cmd.kind == 'order' || cmd.kind == 'open' || cmd.kind == 'remove') &&
-        cmd.table != null &&
-        !cmd.askWhich &&
-        !cmd.newTable;
-    if (!localConfident) {
-      // 1) something the AI taught us before: local, free, no token
-      final learned = await learnedCommand(t);
-      if (learned != null) {
-        cmd = learned;
-        via = 'learned';
-      } else {
-        final cfg = await AiConfig.load();
-        if (cfg.ready) {
-          // 2) outside the app's business? refuse locally, never spend a token
-          final items = [for (final i in await ParseCache.items()) '${i['name']}'];
-          final tables = [for (final x in await ParseCache.tables()) '${x['name']}'];
-          if (!inScope(t, items, tables)) {
-            return say('ده خارج اختصاصي يا معلم. أنا مساعد الكاشير بس: الطاولات والطلبات والمنيو والمخزون والمبيعات.', keys: ['out_of_scope']);
-          }
-          // 3) the model decides and calls the real tools; anything it cannot
-          //    answer stays on the old JSON-intent path below.
-          if (await toolTurn(t)) return;
-          if (chat.capped) {
-            chat.capped = false;
-            return say('القهوجي مشغول شوية من كتر الطلبات، جرّب تاني بعد دقيقة.', keys: ['not_understood']);
-          }
-          if (chat.lastError != null) {
-            // Both models failed: show Google's own words, then carry on with the local
-            // rules so the sentence is still handled by what the app knows by heart.
-            final why = chat.lastError!;
-            chat.lastError = null;
-            add(_Msg('جوجل مردتش على الطلب: $why', false));
-          } else {
-            // 4) ask the AI, and remember the answer so the next time is local
-            final ai = await aiCommand(t);
-            if (ai != null) {
-              cmd = ai;
-              via = 'ai';
-            }
-          }
-        }
-      }
+    if (await toolTurn(t)) return;
+    if (chat.capped) {
+      chat.capped = false;
+      return say('القهوجي مشغول شوية من كتر الطلبات، جرّب تاني بعد دقيقة.', keys: ['not_understood']);
     }
-    try {
-      await recordStat(norm(t), via);
-    } catch (_) {}
-
-    // "ضيف عليها كمان ..." continues on the last table we used
-    if (!cmd.newTable && cmd.table == null && lastTableId != null && (cmd.kind == 'order' || cmd.kind == 'unknown') && RegExp(r'(عليها|عليه|نفسها|كمان|كمل|ضيف علي)').hasMatch(n)) {
-      cmd.table = await _tableById(lastTableId);
-    }
-    // what the inspector shows as "فهمت"
-    lastTurn = AgentTurn(t, _describe(cmd));
-    // every action runs on the logged-in user's own permissions: no more, no less
-    final need = permsFor(cmd.kind, cmd.query);
-    if (!canAny(need)) return notAllowed(need);
-    switch (cmd.kind) {
-      case 'order':
-        pending = cmd;
-        if (cmd.newTable) return confirmOrder(cmd);
-        if (cmd.table == null) return askTable(cmd);
-        return confirmOrder(cmd);
-      case 'open_new':
-        pending = cmd;
-        return confirmOrder(cmd);
-      case 'remove':
-        return removeLines(cmd);
-      case 'open':
-        final tb = cmd.table!;
-        say('فتحت ${tb['name']}', keys: ['opened'], tail: '${tb['name']}');
-        if (!mounted) return;
-        Navigator.pop(context);
-        navKey.currentState?.push(MaterialPageRoute(builder: (_) => TableDetail(tableId: '${tb['id']}', name: '${tb['name']}', isRental: tb['type'] == 'rental')));
-        return;
-      case 'query':
-        return answerQuery(cmd.query);
-      case 'salary':
-        return paySalaryByName(cmd.arg);
-      case 'expense':
-        return addExpenseByVoice(cmd.arg, cmd.amount);
-      case 'customer':
-        if (cmd.table != null) return setCustomerByVoice(cmd.table, cmd.arg);
-        return askTable(cmd);
-      default:
-        return notUnderstood(t);
-    }
+    final why = chat.lastError;
+    chat.lastError = null;
+    say(why == null
+        ? 'مش قادر أفهم الطلب دلوقتي. جرّب صيغة تانية.'
+        : 'جوجل مردتش على الطلب: $why', keys: ['not_understood']);
   }
 
   /// Not understood: ask which item he means, and remember the answer as an alias.
@@ -1567,26 +1472,8 @@ class _AssistantSheetState extends State<AssistantSheet> {
                 IconButton(icon: const Icon(Icons.close, color: Colors.white70), onPressed: () => Navigator.pop(c)),
               ]),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-              child: Row(children: [
-                Text('التعلم $learnPct%', style: const TextStyle(fontSize: 11.5, color: Colors.white70)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: LinearProgressIndicator(
-                      value: learnPct / 100,
-                      minHeight: 6,
-                      backgroundColor: const Color(0x33D4AF37),
-                      color: gold,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text('$learnPhrases جملة', style: const TextStyle(fontSize: 11, color: Colors.white54)),
-              ]),
-            ),
+            // The learning percentage and the learned phrases are gone from the screen:
+            // القهوجي is AI only now, so a number about local learning means nothing.
             const Divider(color: Color(0x44D4AF37), height: 1),
             Expanded(
               child: ListView(controller: scroll, padding: const EdgeInsets.all(12), children: [

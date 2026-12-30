@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cafe_cashier/agent_llm.dart';
 import 'package:cafe_cashier/agent_tools.dart';
 import 'package:cafe_cashier/assistant_ai.dart' show AiConfig, googleError, pickFlash, pickGemma;
+import 'package:cafe_cashier/home.dart' show Prefs;
 import 'package:cafe_cashier/pages3.dart' show putSetting;
 import 'package:cafe_cashier/core.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -221,5 +222,63 @@ void main() {
     expect(turn, null, reason: 'no answer is invented when every model fails');
     expect('${chat.lastError}'.contains('API key not valid'), isTrue);
     expect(isQuotaFailure('${chat.lastError}'), isFalse, reason: 'a bad key is not a quota problem');
+  });
+
+  test('nothing local answers a sentence any more', () async {
+    // the assistant path must be AI only: this fails the moment a rule is put back in front
+    final src = File('lib/assistant.dart').readAsStringSync();
+    final at = src.indexOf('Future<void> handle(String t) async {');
+    expect(at, greaterThan(0));
+    final body = src.substring(at, src.indexOf('/// Not understood', at));
+    expect(body.contains('toolTurn'), isTrue, reason: 'the model path must be the one that answers');
+    expect(body.contains('parseCommand'), isFalse, reason: 'a local rule was put back in front of the model');
+    expect(body.contains('learnedCommand'), isFalse, reason: 'a learned phrase was put back in front of the model');
+    expect(body.contains('aiCommand'), isFalse, reason: 'the old JSON-intent path is back');
+    expect(body.contains('Prefs.offline'), isTrue, reason: 'offline must be refused plainly');
+  });
+
+  test('offline refuses with a message and never calls the model', () async {
+    await putSetting('ai_enabled', '1');
+    await Db.setKv('ai_key', 'test-key');
+    var called = false;
+    final chat = AgentChat(streamer: (key, id, onText) async {
+      called = true;
+      return AgentRound(text: 'مش المفروض نوصل هنا');
+    });
+    Prefs.offline.value = true;
+    final cfg = await AiConfig.load();
+    expect(cfg.ready, isFalse, reason: 'offline means the model is off');
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, null);
+    expect(called, isFalse, reason: 'no network call at all when offline');
+    Prefs.offline.value = false;
+  });
+
+  test('a write the model asks for still waits for the card', () async {
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemma4');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    await Db.d.rawDelete('DELETE FROM orders');
+    final call = {
+      'name': 'add_items',
+      'args': {
+        'table': '3',
+        'lines': [
+          {'item': 'قهوة', 'qty': 1}
+        ]
+      }
+    };
+    final chat = AgentChat(streamer: (key, id, onText) async => AgentRound(
+          calls: [call],
+          modelParts: [
+            {'functionCall': call}
+          ],
+        ));
+    final turn = await chat.ask('ضيف قهوة على ٣');
+    expect(turn, isNotNull);
+    expect(turn!.proposal, isNotNull, reason: 'the model cannot write on its own');
+    expect(turn.proposal!.tool, 'add_items');
+    expect(await Db.q('SELECT * FROM orders'), isEmpty, reason: 'nothing is written before the user taps');
   });
 }

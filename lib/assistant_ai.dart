@@ -471,11 +471,19 @@ Future<Map<String, dynamic>?> recallPhrase(String phrase) async {
     }
     final all = await Db.q('SELECT * FROM assistant_learned ORDER BY uses DESC LIMIT 200');
     final w = _words(p);
-    if (w.length < 3) return null;
+    if (w.length < 4) return null;
+    // A learned sentence may only be reused when it is the same sentence in substance:
+    // same numbers, same length, near-total word overlap. Otherwise "ضيف ٢ شاي على ٣"
+    // would replay a learned "ضيف ٢ قهوة على ٣" and quietly add the wrong item.
+    final pNums = RegExp(r'\d+').allMatches(p).map((m) => m.group(0)).toSet();
+    if (pNums.isNotEmpty) return null; // anything with a quantity is never fuzzy-matched
     Map<String, Object?>? best;
     var bestScore = 0.0;
     for (final r in all) {
-      final rw = _words('${r['phrase']}');
+      final phrase = '${r['phrase']}';
+      final rNums = RegExp(r'\d+').allMatches(phrase).map((m) => m.group(0)).toSet();
+      if (rNums.isNotEmpty || rNums != pNums) continue;
+      final rw = _words(phrase);
       if (rw.isEmpty) continue;
       final inter = w.intersection(rw).length;
       final score = inter / (w.union(rw).length);
@@ -484,7 +492,7 @@ Future<Map<String, dynamic>?> recallPhrase(String phrase) async {
         best = r;
       }
     }
-    if (best == null || bestScore < 0.8) return null;
+    if (best == null || bestScore < 0.95) return null;
     await Db.d.rawUpdate('UPDATE assistant_learned SET uses=uses+1 WHERE id=?', [best['id']]);
     return jsonDecode('${best['payload']}') as Map<String, dynamic>;
   } catch (_) {
@@ -513,26 +521,48 @@ String _n(String s) => s
 
 /// True when the sentence is about the cafe app itself (menu, tables, orders, stock, sales, drawer, shifts).
 /// Anything else is refused locally so no tokens are spent.
-bool inScope(String raw, List<String> items, List<String> tables) {
+/// Words that only ever come up inside the cafe's work. If one of them is in the
+/// sentence it is our business, whatever else it says.
+const cafeWords = [
+  'طاوله','طاولة','ترابيزه','ترابيزة','طربيزه','طلب','اطلب','ضيف','زود','شيل','الغي','حساب','فاتوره','فاتورة',
+  'دفع','كاش','فيزا','كارت','درج','ورديه','وردية','شيفت','مبيعات','بيع','تقفيل','اقفل','قفل','صنف','اصناف','منيو',
+  'قهوه','قهوة','شاي','مخزون','خامات','نواقص','بوفيه','مطبخ','كافيه','كافي','كاشير','بار','عصير','ساندوتش','اكل',
+  'حلو','مياه','سيلف','سرفيس','خصم','تقرير','ملخص','مصروف','مصاريف','راتب','رواتب','مرتب','موظف','موظفين','خزنه',
+  'خزنة','مورد','موردين','مشتريات','فواتير','فاتوره مورد','عميل','عملاء','جرد','ايجار','حجز','صلاحيه','صلاحية',
+  'سعر','اسعار','منتجات','صناديق','تحصيل','اجمالي','صافي','ضريبه','ضريبة','طباعه','طباعة','طاولات','ترابيزات',
+  'حسابها','حاسبها',
+];
+
+/// True only for something clearly outside the cafe: weather, football, news, code,
+/// translation, general chit-chat. Everything else is let through to the model, because
+/// refusing a real request to save one token is the worse mistake.
+bool looksOutOfScope(String raw, List<String> items, List<String> tables) {
   final t = _n(raw);
-  const cafe = [
-    'طاولة','ترابيزة','ترابيزه','طربيزة','طلب','اطلب','ضيف','زود','شيل','الغي','حساب','فاتورة','دفع','كاش',
-    'درج','وردية','شيفت','مبيعات','تقفيل','صنف','اصناف','منيو','قهوة','شاي','مخزون','نواقص','بوفيه','مطبخ',
-    'كافيه','كافي','كاشير','بار','عصير','ساندوتش','اكل','حلو','مياه','سيلف','سرفيس','خصم','تقرير','مصروف'
-  ];
-  for (final w in cafe) {
-    if (t.contains(w)) return true;
+  for (final w in cafeWords) {
+    if (t.contains(_n(w))) return false;
   }
   for (final i in items) {
     final nm = _n(i);
-    if (nm.length > 2 && t.contains(nm)) return true;
+    if (nm.length > 2 && t.contains(nm)) return false;
   }
   for (final x in tables) {
     final nm = _n(x);
-    if (nm.length > 2 && t.contains(nm)) return true;
+    if (nm.length > 2 && t.contains(nm)) return false;
+  }
+  if (RegExp(r'\d').hasMatch(t)) return false; // numbers are always our business
+  const outside = [
+    'طقس','الجو','مطر','حراره','كوره','ماتش','مباراه','دوري','لاعب','فريق','اخبار','سياسه','رئيس','انتخابات',
+    'فيلم','مسلسل','اغنيه','اغاني','موسيقي','كود','برمجه','بايثون','جافا','ترجمه','ترجم','قصيده','نكته',
+    'فلسفه','دين','فتوي','سعر الدولار','العمله','بورصه','اسهم','بتاع مين','انت مين','اسمك ايه','عامل ايه',
+  ];
+  for (final w in outside) {
+    if (t.contains(_n(w))) return true;
   }
   return false;
 }
+
+/// Kept for the older callers: a sentence is "in scope" unless it is clearly outside.
+bool inScope(String raw, List<String> items, List<String> tables) => !looksOutOfScope(raw, items, tables);
 
 Future<Map<String, dynamic>?> aiInterpret(String text, List<String> items, List<String> tables) async {
   final cfg = await AiConfig.load();
@@ -1097,35 +1127,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       const Text('كل قسم بيتحفظ لوحده وبيتفحص لوحده: حفظ Gemma مش بيلمس Flash والعكس، وفشل واحد مبيخليش التاني يبان بايظ. المفتاح بيتحفظ على الموبايل ده بس، ومش بيتزامن ومش جوه التطبيق.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
       const SizedBox(height: 8),
-      Row(children: [
-        const Icon(Icons.school_outlined, size: 16, color: gold),
-        const SizedBox(width: 6),
-        Expanded(child: Text('التعلم: $learnPct%  •  $learned جملة من الـ AI', style: const TextStyle(fontSize: 12.5, color: Colors.white70))),
-        TextButton(
-          onPressed: () async {
-            await Db.d.delete('assistant_learned');
-            setState(() => learned = 0);
-            if (c.mounted) toast(c, 'تمسح اللي اتعلمه');
-          },
-          child: const Text('مسح'),
-        ),
-      ]),
-      const Divider(height: 30),
-      const Text('الكلمات اللي القهوجي اتعلمها', style: TextStyle(color: gold, fontWeight: FontWeight.bold, fontSize: 16)),
-      if (aliases.isEmpty) const Padding(padding: EdgeInsets.all(10), child: Text('لسه مفيش. لما يسألك تقصد أنهي صنف وتختار، بيحفظها هنا.', style: TextStyle(color: Colors.white60))),
-      for (final a in aliases)
-        ListTile(
-          dense: true,
-          title: Text('"${a['alias']}"  ←  ${a['target']}'),
-          subtitle: Text('${a['kind'] == 'table' ? 'طاولة' : 'صنف'} | استُخدمت ${a['uses']} مرة'),
-          trailing: IconButton(
-              icon: const Icon(Icons.delete_outline),
-              onPressed: () async {
-                await Db.d.delete('assistant_aliases', where: 'id=?', whereArgs: [a['id']]);
-                Db.catalogV++;
-                refresh();
-              }),
-        ),
+      const SizedBox(height: 4),
+      const Text('القهوجي بقى ذكاء اصطناعي بس: مفيش قواعد محلية ولا تعلّم على الجهاز، فكل جملة بتروح للموديل.',
+          style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
     ]);
   }
 }
