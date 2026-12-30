@@ -656,7 +656,13 @@ class _Msg {
   String text;
   final bool mine;
   final List<(String, VoidCallback)> actions;
-  _Msg(this.text, this.mine, [this.actions = const []]);
+
+  /// The quiet grey line under a reply: which model actually answered.
+  final String? note;
+
+  /// A meta line is not a bubble: small, grey, no border.
+  final bool meta;
+  _Msg(this.text, this.mine, [this.actions = const [], this.note, this.meta = false]);
 }
 
 class AssistantSheet extends StatefulWidget {
@@ -752,6 +758,25 @@ class _AssistantSheetState extends State<AssistantSheet> {
       Voice.stop();
     } catch (_) {}
     super.dispose();
+  }
+
+  /// «بيفكر…» shows the moment he sends, and the first streamed token replaces it.
+  int addThinking() {
+    final idx = msgs.length;
+    add(_Msg('بيفكر…', false));
+    return idx;
+  }
+
+  void replaceThinking(int idx, String text) {
+    if (idx < 0 || idx >= msgs.length) return;
+    if (!mounted) return;
+    setState(() => msgs[idx].text = text);
+  }
+
+  void dropThinking(int idx) {
+    if (idx < 0 || idx >= msgs.length) return;
+    if (!mounted) return;
+    setState(() => msgs.removeAt(idx));
   }
 
   void add(_Msg m) {
@@ -1031,24 +1056,26 @@ class _AssistantSheetState extends State<AssistantSheet> {
   Future<bool> toolTurn(String t, {List<Map<String, Object?>> parts = const []}) async {
     final c = chat;
     var streamed = false;
-    var idx = -1;
+    final idx = addThinking();
     LlmTurn? turn;
     try {
       turn = await c.ask(t, parts: parts, onText: (soFar) {
         if (!mounted) return;
-        if (!streamed) {
-          streamed = true;
-          idx = msgs.length;
-          add(_Msg(soFar, false));
-        } else if (idx >= 0 && idx < msgs.length) {
-          setState(() => msgs[idx].text = soFar);
-        }
+        streamed = true;
+        replaceThinking(idx, soFar);
       });
     } catch (_) {
+      dropThinking(idx);
       return false;
     }
-    if (turn == null) return false;
-    if (turn.text.trim().isEmpty && turn.steps.isEmpty && turn.proposal == null) return false;
+    if (turn == null) {
+      dropThinking(idx);
+      return false;
+    }
+    if (turn.text.trim().isEmpty && turn.steps.isEmpty && turn.proposal == null) {
+      dropThinking(idx);
+      return false;
+    }
     _showTurn(t, turn, streamed: streamed, idx: idx);
     return true;
   }
@@ -1056,19 +1083,20 @@ class _AssistantSheetState extends State<AssistantSheet> {
   /// Puts a model turn in the chat: the sentence, the tools it ran, and the card that
   /// asks for a yes before anything changes.
   void _showTurn(String t, LlmTurn turn, {bool streamed = false, int idx = -1}) {
-    if (turn.answeredBy != null) {
-      add(_Msg('رد عليك بـ ${turn.answeredBy} لأن الموديل اللي اخترته مش شغال دلوقتي.', false));
-    }
     final rec = lastTurn ?? AgentTurn(t, 'القهوجي');
     for (final s in turn.steps) {
       if (!rec.steps.contains(s)) rec.steps.add(s);
     }
     lastTurn = rec;
     final text = turn.text.trim();
+    // The quiet line under the reply: the model that actually answered, so he sees a
+    // failover himself. It is not spoken and never goes back into the conversation.
+    final who = chat.lastModel.isEmpty ? null : 'ردّ: ${chat.lastModel}';
     if (streamed && idx >= 0 && idx < msgs.length) {
-      if (text.isNotEmpty) setState(() => msgs[idx].text = text);
+      setState(() => msgs[idx].text = text);
+      if (who != null) setState(() => msgs.insert(idx + 1, _Msg(who, false, const [], null, true)));
     } else if (text.isNotEmpty) {
-      add(_Msg(text, false));
+      add(_Msg(text, false, const [], who));
     }
     if (text.isNotEmpty && voiceReply) Voice.say(text);
     final p = turn.proposal;
@@ -1482,15 +1510,26 @@ class _AssistantSheetState extends State<AssistantSheet> {
                     alignment: m.mine ? AlignmentDirectional.centerStart : AlignmentDirectional.centerEnd,
                     child: Container(
                       constraints: BoxConstraints(maxWidth: MediaQuery.of(c).size.width * 0.78),
-                      margin: const EdgeInsets.symmetric(vertical: 4),
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: m.mine ? const Color(0xFF5A4030) : const Color(0xFF2E2118),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: m.mine ? Colors.transparent : const Color(0x55D4AF37)),
-                      ),
+                      margin: EdgeInsets.only(top: m.meta ? 0 : 4, bottom: m.meta ? 6 : 4),
+                      padding: m.meta ? const EdgeInsets.symmetric(horizontal: 6) : const EdgeInsets.all(12),
+                      decoration: m.meta
+                          ? const BoxDecoration(color: Colors.transparent)
+                          : BoxDecoration(
+                              color: m.mine ? const Color(0xFF5A4030) : const Color(0xFF2E2118),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: m.mine ? Colors.transparent : const Color(0x55D4AF37)),
+                            ),
                       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        Text(m.text, style: const TextStyle(fontSize: 14.5, height: 1.4)),
+                        Text(m.text,
+                            style: m.meta
+                                ? TextStyle(fontSize: 10.5, color: Colors.white.withValues(alpha: .38))
+                                : const TextStyle(fontSize: 14.5, height: 1.4)),
+                        if (m.note != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(m.note!,
+                                style: TextStyle(fontSize: 10.5, color: Colors.white.withValues(alpha: .38))),
+                          ),
                         if (m.actions.isNotEmpty)
                           Padding(
                             padding: const EdgeInsets.only(top: 8),

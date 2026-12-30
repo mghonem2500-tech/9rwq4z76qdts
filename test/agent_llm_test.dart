@@ -337,6 +337,7 @@ void main() {
     expect(turn, isNotNull);
     expect(turn!.answeredBy, 'Gemma 4');
     expect(turn.text, 'ماشي يا معلمي');
+    expect(chat.lastModel, 'Gemma 4', reason: 'the attribution under the reply names the model that answered');
   });
 
   test('both busy says busy, not a rejected key', () async {
@@ -405,5 +406,33 @@ void main() {
     expect(turn.proposal, isNotNull, reason: 'the order still stops at the confirm card');
     expect(turn.proposal!.tool, 'add_items');
     expect(await Db.q('SELECT * FROM orders'), isEmpty, reason: 'nothing is written before the tap');
+  });
+
+  test('the request carries only the tools and the recent turns it needs', () {
+    final plain = toolsForSentence('كاش الدرج كام');
+    final all = toolDeclarations();
+    expect(plain.length, lessThan(all.length), reason: 'a plain question must not ship all 54 tools');
+    expect(plain.any((t) => t['name'] == 'drawer_cash'), isTrue);
+    final supplier = toolsForSentence('عليا كام لمورد الخير');
+    expect(supplier.any((t) => t['name'] == 'supplier_balance' || t['name'] == 'unpaid_invoices'), isTrue);
+    final salary = toolsForSentence('اصرف راتب أحمد');
+    expect(salary.any((t) => t['name'] == 'pay_salary'), isTrue);
+    // nothing recognised: everything goes, so a tool is never lost
+    expect(toolsForSentence('حاجة غريبة خالص').length, all.length);
+  });
+
+  test('only the recent turns go back to the model', () async {
+    final chat = AgentChat();
+    for (var i = 0; i < 20; i++) {
+      chat.contents.add({
+        'role': i.isEven ? 'user' : 'model',
+        'parts': [
+          {'text': 'turn $i'}
+        ]
+      });
+    }
+    final sent = chat.recentContents();
+    expect(sent.length, lessThanOrEqualTo(8));
+    expect('${(sent.last['parts'] as List).first['text']}', 'turn 19', reason: 'the newest turn is always kept');
   });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -81,6 +82,82 @@ List<Map<String, dynamic>> toolDeclarations() => [
         },
     ];
 
+/// Tools whose family the sentence is likely to need, plus the ones every sentence may
+/// touch. Falls back to the full list when nothing matches, so a tool is never lost.
+List<Map<String, dynamic>> toolsForSentence(String sentence) {
+  final all = toolDeclarations();
+  final t = sentence.toLowerCase();
+  if (t.trim().isEmpty) return all;
+  const always = {
+    'list_tables',
+    'open_tables',
+    'open_table',
+    'add_items',
+    'close_table',
+    'set_customer',
+    'sales_today',
+    'summary',
+    'drawer_cash',
+    'low_stock',
+    'shift_summary',
+  };
+  final picked = <String>{...always};
+  void add(String family, List<String> words) {
+    for (final w in words) {
+      if (t.contains(w)) {
+        for (final tool in AgentTools.all) {
+          if (tool.name.startsWith(family)) picked.add(tool.name);
+        }
+        return;
+      }
+    }
+  }
+
+  add('pay_supplier', ['مورد', 'موردين']);
+  add('new_purchase_invoice', ['مورد', 'فاتوره', 'فاتورة', 'مشتريات']);
+  add('supplier', ['مورد', 'موردين', 'عليه باقي', 'كشف']);
+  add('unpaid_invoices', ['فاتوره', 'فاتورة', 'باقي', 'مشتريات']);
+  add('purchase_orders', ['امر شراء', 'أمر شراء', 'مشتريات']);
+  add('treasury', ['خزنه', 'خزنة', 'مصروف ادار', 'خزينة']);
+  add('list_users', ['مستخدم', 'مستخدمين', 'صلاحي', 'صلاحية']);
+  add('set_permission', ['صلاحي', 'صلاحية']);
+  add('list_user_permissions', ['صلاحي', 'صلاحية']);
+  add('add_customer', ['عميل', 'عملاء', 'زبون']);
+  add('list_customers', ['عميل', 'عملاء', 'زبون']);
+  add('add_product', ['صنف جديد', 'منيو', 'منتجات', 'ضيف صنف']);
+  add('edit_price', ['سعر', 'اسعار', 'أسعار', 'غير السعر']);
+  add('list_products', ['منيو', 'منتجات', 'الاسعار', 'الأسعار']);
+  add('set_stock', ['جرد', 'مخزون', 'خامات']);
+  add('adjust_stock', ['مخزون', 'خامات', 'زود', 'نقص']);
+  add('stock_of', ['رصيد', 'مخزون', 'خامه', 'خامة']);
+  add('stock_levels', ['مخزون', 'خامات', 'ارصده', 'أرصدة']);
+  add('staff_consumption', ['استهلاك', 'موظف', 'موظفين']);
+  add('sales_return', ['مرتجع', 'رجعت', 'ارجاع', 'إرجاع']);
+  add('mark_prepared', ['مطبخ', 'خلص', 'جهز']);
+  add('kitchen_pending', ['مطبخ', 'اوردرات', 'طلبات المطبخ']);
+  add('start_rental', ['ايجار', 'إيجار', 'شيشه', 'بلايستيشن']);
+  add('open_rentals', ['ايجار', 'إيجار']);
+  add('set_shop_name', ['اسم الكافيه', 'اسم الكافي']);
+  add('set_tax', ['ضريبه', 'ضريبة']);
+  add('set_receipt_footer', ['فاتوره', 'فاتورة', 'تذييل']);
+  add('activity_today', ['سجل', 'حركات', 'مين عمل']);
+  add('check_update', ['تحديث', 'اصدار', 'إصدار']);
+  add('pay_salary', ['راتب', 'رواتب', 'مرتب']);
+  add('salaries_today', ['راتب', 'رواتب', 'مرتب']);
+  add('add_expense', ['مصروف', 'مصاريف']);
+  add('expenses_list', ['مصروف', 'مصاريف']);
+  add('expenses_today', ['مصروف', 'مصاريف']);
+  add('sales_by_day', ['مبيعات', 'ايام', 'أيام']);
+  add('payment_split', ['كاش', 'فيزا', 'كارت', 'مبيعات']);
+  add('top_items', ['اكتر', 'أكتر', 'مبيع']);
+  add('remove_item', ['شيل', 'امسح', 'الغي', 'احذف']);
+  add('open_shift', ['افتح ورديه', 'افتح وردية', 'ورديه جديدة']);
+  add('close_shift', ['اقفل ورديه', 'اقفل وردية', 'تقفيل']);
+  final out = [for (final d in all) if (picked.contains(d['name'])) d];
+  // Nothing recognised: send everything rather than hide a tool it may need.
+  return out.length >= 8 ? out : all;
+}
+
 Map<String, dynamic> _prop(String kind) {
   switch (kind) {
     case 'number':
@@ -163,6 +240,12 @@ class AgentChat {
 
   /// Google's own words when a call failed, so the chat can show the real reason.
   String? lastError;
+
+  /// What the last turn actually cost, so the inspector can show real numbers.
+  int lastTtftMs = 0;
+  int lastTotalMs = 0;
+  String lastModel = '';
+  int lastToolCount = 0;
 
   /// At most 20 model calls a minute: a stuck loop or a child tapping send cannot burn
   /// the key's free tier. Past that the app answers with its own local rules.
@@ -284,6 +367,9 @@ class AgentChat {
     final chosen = prefer ?? cfg.family;
     final order = <String>[chosen, otherFamily(chosen)];
     String? firstError;
+    final started = DateTime.now();
+    lastTtftMs = 0;
+    lastModel = '';
     for (final fam in order) {
       if (cfg.keyFor(fam).trim().isEmpty) continue;
       if (resting(cfg, fam)) continue;
@@ -294,12 +380,13 @@ class AgentChat {
       }
       var spoke = false;
       LlmTurn? turn = await _loop(cfg, fam, id, (soFar) {
+        if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
         spoke = true;
         onText?.call(soFar);
       });
       // A busy model (503 / high demand) is worth one more try before giving up on it.
       if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
-        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        await Future<void>.delayed(const Duration(milliseconds: 900));
         turn = await _loop(cfg, fam, id, (soFar) {
           spoke = true;
           onText?.call(soFar);
@@ -307,6 +394,8 @@ class AgentChat {
       }
       if (turn != null) {
         activeFamily = fam;
+        lastModel = labelOf(fam);
+        lastTotalMs = DateTime.now().difference(started).inMilliseconds;
         return fam == chosen ? turn : LlmTurn(turn.text, turn.steps, turn.proposal, labelOf(fam));
       }
       // The model failed. If it had already started writing, the sentence is half on
@@ -349,6 +438,33 @@ class AgentChat {
         'rest_until': rest ? until.toIso8601String() : '',
       });
     } catch (_) {}
+  }
+
+  /// The sentence we are answering, for picking the tools it needs.
+  String _lastUserText() {
+    for (var i = contents.length - 1; i >= 0; i--) {
+      final c = contents[i];
+      if (c['role'] != 'user') continue;
+      final parts = c['parts'];
+      if (parts is! List) continue;
+      for (final p in parts) {
+        if (p is Map && p['text'] is String && '${p['text']}'.trim().isNotEmpty) return '${p['text']}';
+      }
+    }
+    return '';
+  }
+
+  /// Only the recent turns go back to the model: the tool loop needs the last few, not
+  /// the whole shift's chat. The local copy stays complete for the inspector.
+  List<Map<String, dynamic>> recentContents() {
+    const keep = 8;
+    if (contents.length <= keep) return contents;
+    final tail = contents.sublist(contents.length - keep);
+    // never start a request with a tool result whose call is missing
+    final first = tail.first;
+    final parts = first['parts'];
+    final isToolResult = parts is List && parts.isNotEmpty && parts.first is Map && (parts.first as Map).containsKey('functionResponse');
+    return isToolResult ? contents.sublist(contents.length - keep + 1) : tail;
   }
 
   Future<String?> _modelFor(AiConfig cfg, String family) async {
@@ -446,12 +562,15 @@ class AgentChat {
   /// The HTTP round: SSE streaming so the words land as the model writes them.
   Future<AgentRound> _httpStream(String key, String id, void Function(String soFar)? onText) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    var timedOut = false;
     try {
       final uri = Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:streamGenerateContent?alt=sse');
       final req = await client.postUrl(uri);
       req.headers
         ..set('x-goog-api-key', key.trim())
         ..set('content-type', 'application/json');
+      final tools = toolsForSentence(_lastUserText());
+      lastToolCount = tools.length;
       req.add(utf8.encode(jsonEncode({
         'systemInstruction': {
           'parts': [
@@ -459,12 +578,12 @@ class AgentChat {
           ]
         },
         'tools': [
-          {'functionDeclarations': toolDeclarations()}
+          {'functionDeclarations': tools}
         ],
-        'contents': contents,
-        'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 500},
+        'contents': recentContents(),
+        'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 300},
       })));
-      final res = await req.close().timeout(const Duration(seconds: 45));
+      final res = await req.close().timeout(const Duration(seconds: 12));
       if (res.statusCode >= 300) {
         final body = await res.transform(utf8.decoder).join().catchError((_) => '');
         lastError = googleError(body, res.statusCode);
@@ -472,6 +591,8 @@ class AgentChat {
       }
       final text = StringBuffer();
       final calls = <Map<String, dynamic>>[];
+      var firstWord = false;
+      Timer? watchdog;
       void handle(String line) {
         if (!line.startsWith('data:')) return;
         final payload = line.substring(5).trim();
@@ -494,6 +615,10 @@ class AgentChat {
           if (p is! Map) continue;
           final t = p['text'];
           if (t is String && t.isNotEmpty) {
+            if (!firstWord) {
+              firstWord = true;
+              watchdog?.cancel();
+            }
             text.write(t);
             onText?.call(text.toString());
           }
@@ -513,17 +638,31 @@ class AgentChat {
         }
       }
 
+      // No first token in nine seconds is a failure, not something to keep waiting on.
+      watchdog = Timer(const Duration(seconds: 9), () {
+        if (!firstWord) {
+          timedOut = true;
+          try {
+            client.close(force: true);
+          } catch (_) {}
+        }
+      });
       var rest = '';
       await for (final chunk in res.transform(utf8.decoder)) {
         rest += chunk;
-        var at = rest.indexOf('\\n');
+        var at = rest.indexOf('\n');
         while (at >= 0) {
           handle(rest.substring(0, at).trimRight());
           rest = rest.substring(at + 1);
-          at = rest.indexOf('\\n');
+          at = rest.indexOf('\n');
         }
       }
       if (rest.trim().isNotEmpty) handle(rest.trimRight());
+      watchdog?.cancel();
+      if (!firstWord && calls.isEmpty) {
+        lastError = 'الموديل اتأخر في الرد (أكتر من ٩ ثواني). جرّب تاني.';
+        return AgentRound.fail();
+      }
       final modelParts = <Map<String, dynamic>>[
         if (text.isNotEmpty) {'text': text.toString()},
         for (final c in calls)
@@ -533,7 +672,9 @@ class AgentChat {
       ];
       return AgentRound(text: text.toString(), calls: calls, modelParts: modelParts);
     } catch (_) {
-      lastError = 'مش قادر أوصل بجوجل. اتأكد من النت.';
+      lastError = timedOut
+          ? 'الموديل اتأخر في الرد (أكتر من ٩ ثواني). جرّب تاني.'
+          : 'مش قادر أوصل بجوجل. اتأكد من النت.';
       return AgentRound.fail();
     } finally {
       client.close();
