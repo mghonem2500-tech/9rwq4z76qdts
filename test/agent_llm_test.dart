@@ -96,6 +96,9 @@ void main() {
       'pay_supplier',
       'new_purchase_invoice',
       'add_product',
+      'mark_prepared',
+      'set_stock',
+      'set_permission',
     };
     for (final t in AgentTools.all) {
       expect(t.needsConfirm, mustAsk.contains(t.name), reason: 'needsConfirm wrong for ${t.name}');

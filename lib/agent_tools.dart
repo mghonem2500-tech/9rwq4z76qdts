@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 import 'assistant.dart' show norm, tableNo;
 import 'core.dart';
 import 'home.dart' show Prefs, lowStock, addOrderLine;
-import 'main.dart' show can, permLabels, Sync;
+import 'main.dart' show can, permLabels, permsOf, Sync;
 import 'pages.dart' show ShiftsPage, adminExpenseForPayment;
 import 'tables.dart' show clearCustomerIfEmpty, closeTable;
 
@@ -797,6 +797,134 @@ class AgentTools {
         if (await _item(name) != null) return AgentResult.fail('فيه صنف بالاسم ده في المنيو.');
         await Db.insert('items', {'id': newId('it_'), 'name': name, 'price': price, 'raw_materials': '[]', 'is_fast': 0});
         return AgentResult(true, 'ضفت $name للمنيو بـ ${money(price)}.', {'name': name});
+      },
+    ),
+    AgentTool(
+      name: 'list_user_permissions',
+      label: 'صلاحيات مستخدم',
+      permissions: const ['manage_users'],
+      description: 'صلاحيات مستخدم معين.',
+      params: const {'username': 'text'},
+      run: (a) async {
+        final u = await Db.one('SELECT * FROM users WHERE username=? OR display_name=?', ['${a['username']}', '${a['username']}']);
+        if (u == null) return AgentResult.fail('مفيش مستخدم بالاسم ده.');
+        final p = permsOf(u);
+        final on = [for (final e in p.entries) if (e.value == true) permLabels['${e.key}'] ?? '${e.key}'];
+        return AgentResult(true, '${u['display_name'] ?? u['username']}: ${on.isEmpty ? 'مفيش صلاحيات' : on.join('، ')}.',
+            {'count': on.length});
+      },
+    ),
+    AgentTool(
+      name: 'set_permission',
+      label: 'تشغيل صلاحية',
+      permissions: const ['manage_users'],
+      needsConfirm: true,
+      description: 'يشغّل أو يقفل صلاحية لمستخدم. للمدير، وميقدرش يدّي صلاحية هو نفسه مش واخدها.',
+      params: const {'username': 'text', 'permission': 'text', 'on': 'text'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('تعديل الصلاحيات للمدير بس.');
+        final key = '${a['permission'] ?? ''}'.trim();
+        if (!permLabels.containsKey(key)) {
+          return AgentResult.fail('مفيش صلاحية بالاسم ده. الصلاحيات: ${permLabels.keys.join('، ')}.');
+        }
+        final u = await Db.one('SELECT * FROM users WHERE username=? OR display_name=?', ['${a['username']}', '${a['username']}']);
+        if (u == null) return AgentResult.fail('مفيش مستخدم بالاسم ده.');
+        if ('${u['id']}' == '${Session.user['id']}') return AgentResult.fail('مش هعدل صلاحياتي بنفسي من هنا.');
+        final on = RegExp(r'^(1|true|on|نعم|شغل|شغلها|افتح|yes)$', caseSensitive: false).hasMatch('${a['on'] ?? ''}'.trim());
+        if (on && !can(key)) return AgentResult.fail('الصلاحية دي مش معاك انت نفسك، فمش هديها لحد.');
+        final perms = permsOf(u);
+        perms[key] = on;
+        await Db.update('users', {'permissions': jsonEncode(perms)}, 'id=?', ['${u['id']}'], rowId: '${u['id']}');
+        return AgentResult(true, '${on ? 'شغلت' : 'قفلت'} صلاحية «${permLabels[key]}» لـ ${u['display_name'] ?? u['username']}.',
+            {'permission': key, 'on': on});
+      },
+    ),
+    AgentTool(
+      name: 'kitchen_pending',
+      label: 'المطبخ',
+      permissions: const ['view_pos'],
+      description: 'الأصناف اللي في المطبخ ولسه ما خلصتش.',
+      run: (_) async {
+        final r = await Db.q(
+            "SELECT o.item_name, o.quantity, (SELECT name FROM tables_config t WHERE t.id=o.table_id) tn FROM orders o LEFT JOIN kitchen_order_states k ON k.order_id=o.id WHERE COALESCE(k.prepared,0)=0 AND COALESCE(k.cancelled,0)=0 ORDER BY o.order_time LIMIT 30");
+        if (r.isEmpty) return AgentResult(true, 'مفيش حاجة مستنية في المطبخ.');
+        return AgentResult(
+            true, 'في المطبخ: ${r.map((e) => '${e['quantity']} ${e['item_name']} (${e['tn'] ?? ''})').join('، ')}.', {'count': r.length});
+      },
+    ),
+    AgentTool(
+      name: 'mark_prepared',
+      label: 'خلص من المطبخ',
+      permissions: const ['view_pos'],
+      needsConfirm: true,
+      description: 'يعلّم صنف على طاولة إنه خلص من المطبخ.',
+      params: const {'table': 'table', 'item': 'text'},
+      run: (a) async {
+        final t = await _table(a['table']);
+        if (t == null) return AgentResult.fail('مفيش طاولة بالرقم أو الاسم ده.');
+        final want = norm('${a['item'] ?? ''}');
+        if (want.isEmpty) return AgentResult.fail('محتاج اسم الصنف.');
+        final rows = await Db.q(
+            'SELECT o.* FROM orders o LEFT JOIN kitchen_order_states k ON k.order_id=o.id WHERE o.table_id=? AND COALESCE(k.prepared,0)=0',
+            ['${t['id']}']);
+        Map<String, Object?> hit = {};
+        for (final r in rows) {
+          if (norm('${r['item_name']}').contains(want)) {
+            hit = r;
+            break;
+          }
+        }
+        if (hit.isEmpty) return AgentResult.fail('مفيش ${a['item']} مستني على ${t['name']}.');
+        final now = ts(DateTime.now());
+        final ex = await Db.one('SELECT order_id FROM kitchen_order_states WHERE order_id=?', [hit['id']]);
+        if (ex == null) {
+          await Db.d.insert('kitchen_order_states', {
+            'order_id': hit['id'],
+            'table_id': hit['table_id'],
+            'batch_uuid': newId('b_'),
+            'pending': 0,
+            'sent': 1,
+            'prepared': 1,
+            'prepared_at': now,
+            'item_name': hit['item_name'],
+            'quantity': hit['quantity'],
+            'order_time': hit['order_time'],
+          });
+        } else {
+          await Db.d.update('kitchen_order_states', {'prepared': 1, 'pending': 0, 'prepared_at': now, 'updated_at': now},
+              where: 'order_id=?', whereArgs: [hit['id']]);
+        }
+        DbChanges.bumpAll();
+        return AgentResult(true, '${hit['item_name']} على ${t['name']} خلص من المطبخ.', {'item': '${hit['item_name']}'});
+      },
+    ),
+    AgentTool(
+      name: 'set_stock',
+      label: 'جرد خامة',
+      permissions: const ['view_inventory'],
+      needsConfirm: true,
+      description: 'يسجل رصيد خامة بعد الجرد، ويسجل الفرق في سجل المخزون.',
+      params: const {'item': 'text', 'quantity': 'number'},
+      run: (a) async {
+        final m = await _raw(a['item']);
+        if (m == null) return AgentResult.fail('مفيش خامة بالاسم ده في المخزون.');
+        final v = num0(a['quantity']);
+        if (v < 0) return AgentResult.fail('الرصيد ميكونش بالسالب.');
+        final old = num0(m['stock']);
+        if (v == old) return AgentResult(true, '${m['name']} زي ما هو ${num0(old)} ${m['unit'] ?? ''}.', {'stock': old});
+        final mx = await Db.one('SELECT COALESCE(MAX(id),0) n FROM inventory_logs');
+        await Db.insert('inventory_logs', {
+          'id': int0(mx?['n']) + 1,
+          'item_name': '${m['name']}',
+          'old_stock': old,
+          'new_stock': v,
+          'difference': v - old,
+          'action': 'quick_count',
+          'user_id': Session.name,
+          'created_at': ts(DateTime.now()),
+        });
+        await Db.update('inventory', {'stock': v}, 'id=?', ['${m['id']}'], rowId: '${m['id']}');
+        return AgentResult(true, 'جردت ${m['name']}: من ${num0(old)} لـ ${num0(v)} ${m['unit'] ?? ''}.', {'from': old, 'to': v});
       },
     ),
   ];
