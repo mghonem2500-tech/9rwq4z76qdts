@@ -484,11 +484,18 @@ Future<(int, String)> _realGenerate(String id, String key, String body) async {
   }
 }
 
+/// A key as a person can recognise it without showing it: first six and last four.
+String maskKeyText(String k) {
+  final t = k.trim();
+  if (t.length <= 10) return t.isEmpty ? '(فاضي)' : t;
+  return '${t.substring(0, 6)}…${t.substring(t.length - 4)}';
+}
+
 /// Which key a model is actually using, said in a way a person can check on his phone.
 String keyLabelFor(AiConfig cfg, String fam) {
   final own = (cfg.sectionKeys[fam] ?? '').trim();
-  if (own.isNotEmpty) return 'مفتاح القسم (${AiConfig.maskKey(own)})';
-  return 'المفتاح المشترك (${AiConfig.maskKey(cfg.key)})';
+  if (own.isNotEmpty) return 'مفتاح القسم (${maskKeyText(own)})';
+  return 'المفتاح المشترك (${maskKeyText(cfg.key)})';
 }
 
 /// The test he presses is a real, tiny generateContent on an id the app already knows.
@@ -544,7 +551,7 @@ Future<(bool, String, String)> testAiConnection(String key, String family, {Stri
           }
           if (kind == AgentFail.auth) {
             // this key is refused: the other stored key for this model may be fine
-            refused = AiConfig.maskKey(k);
+            refused = maskKeyText(k);
             refusedWhy = why;
             break;
           }
@@ -552,16 +559,16 @@ Future<(bool, String, String)> testAiConnection(String key, String family, {Stri
             await Future<void>.delayed(const Duration(milliseconds: 1200));
             continue;
           }
-          return (false, '${failureMessage(why)}\nالمفتاح: ${AiConfig.maskKey(k)}\nجوجل: $why', '');
+          return (false, '${failureMessage(why)}\nالمفتاح: ${maskKeyText(k)}\nجوجل: $why', '');
         }
         if (k != first) {
           return (
             true,
-            'تمام! اتوصلنا بـ $id بمفتاح تاني (${AiConfig.maskKey(k)}). المفتاح اللي في القسم مرفوض من جوجل.',
+            'تمام! اتوصلنا بـ $id بمفتاح تاني (${maskKeyText(k)}). المفتاح اللي في القسم مرفوض من جوجل.',
             id
           );
         }
-        return (true, 'تمام! اتوصلنا بـ $id (${AiConfig.maskKey(k)})', id);
+        return (true, 'تمام! اتوصلنا بـ $id (${maskKeyText(k)})', id);
       }
     }
   }
@@ -903,11 +910,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     }
   }
 
-  static String maskKey(String k) {
-    final t = k.trim();
-    if (t.length <= 10) return t.isEmpty ? '(فاضي)' : t;
-    return '${t.substring(0, 6)}…${t.substring(t.length - 4)}';
-  }
+  static String maskKey(String k) => maskKeyText(k);
 
   /// Saves what is typed, whatever it turns out to be: a wrong key still gets saved so
   /// nothing he pasted is lost. Saving never depends on the connection test.
@@ -1094,7 +1097,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     if (!mounted) return;
     setState(() {
       secOk[fam] = false;
-      secMsg[fam] = 'شال مفتاح القسم ده. بقى بيستخدم المفتاح المشترك (${AiConfig.maskKey(fresh.key)}). اضغط «فحص الاتصال» عشان نتأكد.';
+      secMsg[fam] = 'شال مفتاح القسم ده. بقى بيستخدم المفتاح المشترك (${maskKeyText(fresh.key)}). اضغط «فحص الاتصال» عشان نتأكد.';
     });
   }
 
