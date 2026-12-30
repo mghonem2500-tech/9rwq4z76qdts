@@ -22,7 +22,7 @@ class InventoryPage extends StatelessWidget {
     String unit = '${m?['unit'] ?? 'جرام'}';
     const units = ['قطعة', 'كيلو', 'جرام', 'لتر', 'مل', 'علبة', 'كيس', 'كرتون'];
     if (!units.contains(unit)) unit = 'قطعة';
-    await showDialog(animationStyle: AnimationStyle.noAnimation, 
+    await showDlg(
         context: ctx,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -218,7 +218,7 @@ class ItemsPage extends StatelessWidget {
     final mats = [for (final m in parseJsonList('${it?['raw_materials']}')) if (m is Map) {'material': '${m['material']}', 'quantity': num0(m['quantity'])}];
     final inv = [for (final r in await Db.q('SELECT name FROM inventory ORDER BY name')) '${r['name']}'];
     if (!ctx.mounted) return;
-    await showDialog(animationStyle: AnimationStyle.noAnimation, 
+    await showDlg(
         context: ctx,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -350,7 +350,7 @@ class _EmpConsumptionPageState extends State<EmpConsumptionPage> {
   }
 
   Future<void> limits(BuildContext ctx) async {
-    await showDialog(animationStyle: AnimationStyle.noAnimation, 
+    await showDlg(
         context: ctx,
         builder: (d) => StatefulBuilder(builder: (d, set) {
               return FutureBuilder(

@@ -545,7 +545,7 @@ class _TableDetailState extends State<TableDetail> {
     final total = ordersTotal + taxAmt + (snap == null ? 0 : snap['amount'] as double);
     if (selOrders.isEmpty && rental == null) return toast(context, 'حدد أصناف للإغلاق');
     String method = 'cash';
-    final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+    final ok = await showDlg<bool>(
         context: context,
         builder: (d) => StatefulBuilder(
             builder: (d, set) => AlertDialog(
@@ -604,7 +604,7 @@ class _TableDetailState extends State<TableDetail> {
       ..writeln('الدفع: ${{'cash': 'نقدي', 'card': 'بطاقة', 'transfer': 'تحويل'}[method]}')
       ..writeln(foot);
     if (!mounted) return;
-    await showDialog(animationStyle: AnimationStyle.noAnimation, 
+    await showDlg(
         context: context,
         builder: (d) => AlertDialog(
               title: const Text('فاتورة'),
@@ -654,7 +654,7 @@ class _TableDetailState extends State<TableDetail> {
     final name = TextEditingController(text: '${cfg?['customer_name'] ?? ''}');
     String? picked = '${cfg?['customer_name'] ?? ''}';
     var save = true;
-    await showDialog(animationStyle: AnimationStyle.noAnimation, 
+    await showDlg(
       context: context,
       builder: (d) => StatefulBuilder(
         builder: (d, setD) => AlertDialog(

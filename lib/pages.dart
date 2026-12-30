@@ -84,7 +84,7 @@ class ShiftsPage extends StatelessWidget {
       return;
     }
     // The dialog opens immediately; the expected cash is computed behind it, with a spinner, never in front of it.
-    final exp = await showDialog<double>(animationStyle: AnimationStyle.noAnimation, context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
+    final exp = await showDlg<double>(context: c, builder: (_) => CloseShiftDialog(shiftId: '${s['shift_id']}', bd: '${s['business_date']}'));
     if (exp == null) return;
     if (!c.mounted) return;
     final fields = <String, Object?>{

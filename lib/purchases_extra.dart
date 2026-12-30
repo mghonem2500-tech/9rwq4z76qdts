@@ -98,7 +98,7 @@ Future<List<Map<String, Object?>>?> editLines(BuildContext ctx,
   final inv = await Db.q(
       "SELECT id, name, COALESCE(unit,'') unit, COALESCE(avg_cost,0) avg_cost FROM inventory ORDER BY name");
   if (!ctx.mounted) return null;
-  return showDialog<List<Map<String, Object?>>>(
+  return showDlg<List<Map<String, Object?>>>(
       context: ctx,
       builder: (_) => _LinesDialog(title: title, hint: hint, inventory: inv, initial: initial));
 }
@@ -274,7 +274,7 @@ Future<void> newPurchaseInvoice(BuildContext ctx, {String? supplierId}) async {
   List<Map<String, Object?>> lines = [];
   final tot = TextEditingController(), paid = TextEditingController(text: '0'), notes = TextEditingController();
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+  final ok = await showDlg<bool>(
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -391,7 +391,7 @@ Future<void> editPurchaseInvoice(BuildContext ctx, Map<String, Object?> i) async
   final notes = TextEditingController(text: '${i['notes'] ?? ''}');
   final tot = TextEditingController(text: '${num0(i['total_amount']).round()}');
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+  final ok = await showDlg<bool>(
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -592,7 +592,7 @@ Future<void> newPurchaseOrder(BuildContext ctx, {List<Map<String, Object?>> pref
   List<Map<String, Object?>> lines = List<Map<String, Object?>>.from(prefill);
   final notes = TextEditingController();
   if (!ctx.mounted) return;
-  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+  final ok = await showDlg<bool>(
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) => AlertDialog(
@@ -740,7 +740,7 @@ Future<void> newPurchaseReturn(BuildContext ctx) async {
   List<Map<String, Object?>> manual = [];
   final qtyCtl = <String, TextEditingController>{};
   final notes = TextEditingController();
-  final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+  final ok = await showDlg<bool>(
     context: ctx,
     builder: (d) => StatefulBuilder(
       builder: (d, setD) {

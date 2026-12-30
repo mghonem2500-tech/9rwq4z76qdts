@@ -78,9 +78,6 @@ ThemeData luxTheme() {
     dialogTheme: DialogTheme(backgroundColor: panel, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20))),
     floatingActionButtonTheme: const FloatingActionButtonThemeData(backgroundColor: gold, foregroundColor: Colors.black),
     snackBarTheme: SnackBarThemeData(behavior: SnackBarBehavior.floating, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
-    pageTransitionsTheme: PageTransitionsTheme(builders: {
-      TargetPlatform.android: ZoomPageTransitionsBuilder(),
-    }),
   );
 }
 

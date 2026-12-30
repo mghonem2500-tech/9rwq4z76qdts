@@ -14,7 +14,7 @@ Future<void> showUpdatePromptIfAvailable() async {
     final ctx = navKey.currentState?.overlay?.context;
     if (ctx != null && ctx.mounted) {
       _shownThisLaunch = true;
-      await showDialog(animationStyle: AnimationStyle.noAnimation, context: ctx, barrierDismissible: false, barrierColor: const Color(0xCC000000), builder: (_) => UpdateNowCard(info: u));
+      await showDlg(context: ctx, barrierDismissible: false, barrierColor: const Color(0xCC000000), builder: (_) => UpdateNowCard(info: u));
       return;
     }
     await Future.delayed(const Duration(milliseconds: 500));
@@ -88,7 +88,7 @@ class _UpdateNowCardState extends State<UpdateNowCard> {
                         style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: Color(0xFF2A1708))),
                   ),
                 ),
-                if (prog != null) Padding(padding: const EdgeInsets.only(top: 12), child: StaticBar(value: prog, color: gold, background: const Color(0x33FFFFFF))),
+                if (prog != null) Padding(padding: const EdgeInsets.only(top: 12), child: StaticBar(value: prog ?? 0, color: gold, background: const Color(0x33FFFFFF))),
                 if (msg.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 12), child: Text(msg, textAlign: TextAlign.center, style: const TextStyle(fontSize: 13, height: 1.5))),
                 const SizedBox(height: 6),
                 TextButton(onPressed: busy ? null : () => Navigator.of(c).pop(), child: const Text('بعدين', style: TextStyle(color: Colors.white54))),

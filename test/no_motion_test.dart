@@ -33,6 +33,7 @@ const _forbidden = <String>[
   'ScaleTransition(',
   'RotationTransition(',
   'PageRouteBuilder(',
+  'showDialog(',
   'Lottie',
   'Shimmer',
   'Curves.',

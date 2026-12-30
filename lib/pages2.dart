@@ -490,7 +490,7 @@ class _PurchasesPageState extends State<PurchasesPage> {
               if (img.isNotEmpty && File(img).existsSync()) ...[
                 const SizedBox(height: 10),
                 GestureDetector(
-                  onTap: () => showDialog(animationStyle: AnimationStyle.noAnimation, context: ctx, builder: (x) => Dialog(child: InteractiveViewer(child: Image.file(File(img))))),
+                  onTap: () => showDlg(context: ctx, builder: (x) => Dialog(child: InteractiveViewer(child: Image.file(File(img))))),
                   child: ClipRRect(borderRadius: BorderRadius.circular(12), child: Image.file(File(img), height: 180, width: double.infinity, fit: BoxFit.cover)),
                 ),
               ],

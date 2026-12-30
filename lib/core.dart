@@ -396,7 +396,7 @@ class Session {
 Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async {
   final nav = Navigator.of(c, rootNavigator: true);
   var open = true;
-  showDialog<void>(animationStyle: AnimationStyle.noAnimation, 
+  showDlg<void>(
     context: c,
     barrierDismissible: false,
     builder: (_) => PopScope(
@@ -423,7 +423,7 @@ Future<T> withBusy<T>(BuildContext c, String msg, Future<T> Function() fn) async
 
 Future<String?> askText(BuildContext c, String title, {String hint = '', bool num = false, String init = ''}) {
   final t = TextEditingController(text: init);
-  return showDialog<String>(animationStyle: AnimationStyle.noAnimation, 
+  return showDlg<String>(
     context: c,
     builder: (d) => AlertDialog(
       title: Text(title),
@@ -505,13 +505,26 @@ class _LuxToastState extends State<_LuxToast> {
               ),
             ),
           ),
-        ),
       );
 }
 
 
+
+/// A dialog with no animation at all: it is on screen in the same frame it is asked for.
+/// Flutter's own showDialog fades and scales in, and on a weak phone that is a visible wait.
+Future<T?> showDlg<T>(BuildContext c,
+        {required WidgetBuilder builder, bool barrierDismissible = true, Color barrierColor = Colors.black54}) =>
+    showGeneralDialog<T>(
+      context: c,
+      barrierDismissible: barrierDismissible,
+      barrierLabel: 'dialog',
+      barrierColor: barrierColor,
+      transitionDuration: Duration.zero,
+      pageBuilder: (ctx, a1, a2) => builder(ctx),
+    );
+
 Future<bool> confirmDlg(BuildContext c, String msg) async =>
-    (await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+    (await showDlg<bool>(
         context: c,
         builder: (d) => AlertDialog(content: Text(msg), actions: [
               TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('لا')),
@@ -519,7 +532,7 @@ Future<bool> confirmDlg(BuildContext c, String msg) async =>
             ]))) ??
     false;
 
-Future<String?> pickOne(BuildContext c, String title, List<String> opts) => showDialog<String>(animationStyle: AnimationStyle.noAnimation, 
+Future<String?> pickOne(BuildContext c, String title, List<String> opts) => showDlg<String>(
     context: c,
     builder: (d) => SimpleDialog(title: Text(title), children: [
           for (final o in opts) SimpleDialogOption(onPressed: () => Navigator.pop(d, o), child: Text(o, style: const TextStyle(fontSize: 16))),

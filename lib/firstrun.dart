@@ -82,7 +82,7 @@ class _FirstRunPageState extends State<FirstRunPage> {
         return;
       }
       if (!mounted) return;
-      final ok = await showDialog<bool>(animationStyle: AnimationStyle.noAnimation, 
+      final ok = await showDlg<bool>(
           context: context,
           builder: (c) => AlertDialog(
                 title: Text('هيتحمل $total صف'),
