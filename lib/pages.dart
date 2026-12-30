@@ -31,7 +31,7 @@ class ShiftsPage extends StatelessWidget {
 
   /// Offline mode: the shift is a local row that syncs later. One device, so there is
   /// no second phone to disagree with, and nothing waits for the network.
-  static Future<String?> _openShiftLocal(Map<String, Object?> fields) async {
+  static Future<String?> openShiftLocal(Map<String, Object?> fields) async {
     final already = await Db.one("SELECT * FROM shifts WHERE status='open' LIMIT 1");
     if (already != null) return 'فيه وردية مفتوحة بالفعل باسم ${already['cashier_name']}';
     await Db.insert('shifts', fields, idCol: 'shift_id');
@@ -39,7 +39,7 @@ class ShiftsPage extends StatelessWidget {
     return null;
   }
 
-  static Future<String?> _closeShiftLocal(Map<String, Object?> fields) async {
+  static Future<String?> closeShiftLocal(Map<String, Object?> fields) async {
     final s = Session.shift;
     if (s == null) return 'مفيش وردية مفتوحة.';
     final id = '${s['shift_id']}';
@@ -69,7 +69,7 @@ class ShiftsPage extends StatelessWidget {
       'cashier_id': Session.user['id'],
     };
     final result = Prefs.offline.value
-        ? await _openShiftLocal(fields)
+        ? await openShiftLocal(fields)
         : await withBusy(c, 'بنسجل فتح الوردية على السيرفر...', () => Sync.changeShift(fields, opening: true));
     if (result != null && c.mounted) toast(c, result);
   }
@@ -94,7 +94,7 @@ class ShiftsPage extends StatelessWidget {
       'end_cash_expected': exp,
     };
     final result = Prefs.offline.value
-        ? await _closeShiftLocal(fields)
+        ? await closeShiftLocal(fields)
         : await withBusy(c, 'بنسجل قفل الوردية على السيرفر...', () => Sync.changeShift(fields, opening: false));
     if (result != null && c.mounted) toast(c, result);
   }
