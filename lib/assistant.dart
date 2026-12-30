@@ -1097,7 +1097,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
     if (!cfg.ready) return null;
     final items = [for (final i in await ParseCache.items()) '${i['name']}'];
     final tables = [for (final t in await ParseCache.tables()) '${t['name']}'];
-    final res = await aiInterpret(text, [for (final i in items) '${i['name']}'], [for (final t in tables) '${t['name']}']);
+    final res = await aiInterpret(text, items, tables);
     if (res == null) return null;
     final cmd = await _fromPayload(res);
     // AI is a teacher: whatever it understood is stored and reused next time for free.
