@@ -1,10 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import 'assistant.dart' show norm, tableNo;
 import 'core.dart';
 import 'home.dart' show Prefs, lowStock, addOrderLine;
 import 'main.dart' show can, permLabels, Sync;
-import 'pages.dart' show ShiftsPage;
+import 'pages.dart' show ShiftsPage, adminExpenseForPayment;
 import 'tables.dart' show clearCustomerIfEmpty, closeTable;
 
 /// One thing القهوجي can do. Every tool runs the same code the screen runs, checks the
@@ -694,6 +696,109 @@ class AgentTools {
             {'count': r.length});
       },
     ),
+    AgentTool(
+      name: 'pay_supplier',
+      label: 'سداد لمورد',
+      permissions: const ['view_suppliers', 'view_treasury'],
+      needsConfirm: true,
+      description: 'يسدد مبلغ لمورد على أقدم فواتيره، ويسجله في الخزنة.',
+      params: const {'supplier': 'text', 'amount': 'number'},
+      run: (a) async {
+        final sp = await _supplier(a['supplier']);
+        if (sp == null) return AgentResult.fail('مفيش مورد بالاسم ده.');
+        final amt = num0(a['amount']);
+        if (amt <= 0) return AgentResult.fail('محتاج مبلغ أكبر من صفر.');
+        final invs = await Db.q(
+            'SELECT * FROM supplier_invoices WHERE supplier_id=? AND total_amount > paid_amount ORDER BY invoice_date ASC',
+            ['${sp['id']}']);
+        if (invs.isEmpty) return AgentResult.fail('مفيش فواتير عليها باقي للمورد ${sp['name']}.');
+        var left = amt;
+        final now = DateTime.now();
+        var paid = 0.0;
+        for (final i in invs) {
+          if (left <= 0.01) break;
+          final rest = num0(i['total_amount']) - num0(i['paid_amount']);
+          final take = rest < left ? rest : left;
+          await Db.update('supplier_invoices', {'paid_amount': num0(i['paid_amount']) + take}, 'id=?', [i['id']], rowId: '${i['id']}');
+          await Db.insert('supplier_payments', {
+            'id': newId('pay_'),
+            'invoice_id': i['id'],
+            'supplier_id': sp['id'],
+            'amount': take,
+            'paid_by': Session.name,
+            'paid_at': ts(now),
+            'notes': 'سداد من القهوجي',
+          });
+          left -= take;
+          paid += take;
+        }
+        await adminExpenseForPayment('${sp['name']}', paid, ymd(now), 'p_${sp['id']}_${now.microsecondsSinceEpoch}');
+        final rest = amt - paid;
+        return AgentResult(
+            true,
+            'سددت ${money(paid)} لـ ${sp['name']}${rest > 0.01 ? '، وفضل من المبلغ ${money(rest)} مفيش فواتير تستحمله' : ''}.',
+            {'paid': paid});
+      },
+    ),
+    AgentTool(
+      name: 'new_purchase_invoice',
+      label: 'فاتورة مورد',
+      permissions: const ['view_suppliers', 'edit_purchases'],
+      needsConfirm: true,
+      description: 'يسجل فاتورة مورد بالمبلغ والمدفوع منها. الأصناف والمخزون لسه بتتسجل من شاشة المشتريات.',
+      params: const {'supplier': 'text', 'total': 'number', 'paid': 'number'},
+      run: (a) async {
+        final sp = await _supplier(a['supplier']);
+        if (sp == null) return AgentResult.fail('مفيش مورد بالاسم ده.');
+        final total = num0(a['total']);
+        final paid = num0(a['paid']).clamp(0, total).toDouble();
+        if (total <= 0) return AgentResult.fail('محتاج إجمالي الفاتورة.');
+        final now = DateTime.now();
+        final iid = newId('inv_');
+        await Db.insert('supplier_invoices', {
+          'id': iid,
+          'supplier_id': sp['id'],
+          'invoice_date': ymd(now),
+          'total_amount': total,
+          'paid_amount': paid,
+          'items_json': '[]',
+          'image_path': '',
+          'notes': 'فاتورة من القهوجي',
+          'created_at': ts(now),
+        });
+        if (paid > 0) {
+          await Db.insert('supplier_payments', {
+            'id': newId('pay_'),
+            'invoice_id': iid,
+            'supplier_id': sp['id'],
+            'amount': paid,
+            'paid_by': Session.name,
+            'paid_at': ts(now),
+            'notes': 'دفعة مع الفاتورة',
+          });
+          await adminExpenseForPayment('${sp['name']}', paid, ymd(now), 'p_$iid');
+        }
+        return AgentResult(true, 'سجلت فاتورة ${money(total)} لـ ${sp['name']}، مدفوع منها ${money(paid)}.',
+            {'total': total, 'paid': paid});
+      },
+    ),
+    AgentTool(
+      name: 'add_product',
+      label: 'إضافة صنف للمنيو',
+      permissions: const ['view_products'],
+      needsConfirm: true,
+      description: 'يضيف صنف جديد للمنيو بسعر. للمدير بس.',
+      params: const {'name': 'text', 'price': 'number'},
+      run: (a) async {
+        if (!Session.isManager) return AgentResult.fail('إضافة الأصناف للمدير بس.');
+        final name = '${a['name'] ?? ''}'.trim();
+        final price = num0(a['price']);
+        if (name.isEmpty || price <= 0) return AgentResult.fail('محتاج اسم الصنف وسعره.');
+        if (await _item(name) != null) return AgentResult.fail('فيه صنف بالاسم ده في المنيو.');
+        await Db.insert('items', {'id': newId('it_'), 'name': name, 'price': price, 'raw_materials': '[]', 'is_fast': 0});
+        return AgentResult(true, 'ضفت $name للمنيو بـ ${money(price)}.', {'name': name});
+      },
+    ),
   ];
 
   static AgentTool? byName(String name) {
@@ -717,6 +822,16 @@ class AgentTools {
     return 'معلش يا ${Session.name}، العملية دي محتاجة صلاحية «$labels». كلم المدير يفعّلها لك.';
   }
 
+  /// Every tool call leaves one row behind, so the inspector can still show it tomorrow.
+  static Future<void> audit(AgentStep s) async {
+    try {
+      await Db.d.execute(
+          'CREATE TABLE IF NOT EXISTS assistant_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tool TEXT, args TEXT, who TEXT, ok INTEGER, say TEXT, ts TEXT)');
+      await Db.d.rawInsert('INSERT INTO assistant_actions (tool, args, who, ok, say, ts) VALUES (?,?,?,?,?,?)',
+          [s.tool, jsonEncode(s.args), Session.name, s.result.ok ? 1 : 0, s.result.say, ts(DateTime.now())]);
+    } catch (_) {}
+  }
+
   /// Runs a tool with the permission gate and the timing the inspector shows.
   static Future<AgentStep> call(String name, Map<String, dynamic> args) async {
     final tool = byName(name);
@@ -728,14 +843,20 @@ class AgentTools {
     if (perm == null) {
       final step = AgentStep(name, tool.label, args, AgentResult.fail(denial(tool)),
           DateTime.now().difference(started).inMilliseconds, tool.permissions.first, false);
+      await audit(step);
       return step;
     }
     try {
       final res = await tool.run(args);
-      return AgentStep(name, tool.label, args, res, DateTime.now().difference(started).inMilliseconds, perm, true);
+      final step =
+          AgentStep(name, tool.label, args, res, DateTime.now().difference(started).inMilliseconds, perm, true);
+      await audit(step);
+      return step;
     } catch (e) {
-      return AgentStep(name, tool.label, args, AgentResult.fail('حصلت مشكلة وأنا بنفذ: $e'),
+      final step = AgentStep(name, tool.label, args, AgentResult.fail('حصلت مشكلة وأنا بنفذ: $e'),
           DateTime.now().difference(started).inMilliseconds, perm, true);
+      await audit(step);
+      return step;
     }
   }
 }

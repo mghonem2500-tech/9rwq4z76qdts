@@ -32,6 +32,11 @@ void main() {
       final d = decls.firstWhere((x) => x['name'] == t.name, orElse: () => <String, dynamic>{});
       expect(d['name'], t.name, reason: 'tool ${t.name} is missing from the declarations');
       expect('${d['description']}'.trim().isNotEmpty, true);
+      if (t.params.isEmpty) {
+        // a tool that takes nothing sends no schema at all
+        expect(d.containsKey('parameters'), isFalse, reason: 'tool ${t.name} should have no parameters');
+        continue;
+      }
       final params = d['parameters'] as Map<String, dynamic>;
       final props = params['properties'] as Map<String, dynamic>;
       expect(props.keys.toSet(), t.params.keys.toSet(), reason: 'tool ${t.name} params drift');
@@ -88,6 +93,9 @@ void main() {
       'edit_price',
       'add_customer',
       'treasury_add',
+      'pay_supplier',
+      'new_purchase_invoice',
+      'add_product',
     };
     for (final t in AgentTools.all) {
       expect(t.needsConfirm, mustAsk.contains(t.name), reason: 'needsConfirm wrong for ${t.name}');

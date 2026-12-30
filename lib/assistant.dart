@@ -1043,6 +1043,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
     if (p != null) {
       add(_Msg(p.line, false, [
         ('تأكيد', () => _confirmTool()),
+        ('تعديل', () => _editTool()),
         ('إلغاء', () => _cancelTool()),
       ]));
     } else if (rec.steps.isNotEmpty) {
@@ -1071,6 +1072,15 @@ class _AssistantSheetState extends State<AssistantSheet> {
     if (turn != null && (turn.text.trim().isNotEmpty || turn.steps.isNotEmpty)) {
       _showTurn('', turn, streamed: streamed, idx: idx);
     }
+  }
+
+  /// Puts the proposal back in the text box so he can change a word and send it again.
+  void _editTool() {
+    final p = chat.pending;
+    if (p == null) return;
+    chat.cancel();
+    input.text = p.line;
+    setState(() {});
   }
 
   void _cancelTool() {

@@ -239,4 +239,46 @@ void main() {
     expect(again.result.ok, isFalse, reason: 'the same customer must not be added twice');
     expect((await Db.q('SELECT * FROM customers')).length, 1);
   });
+
+  test('paying a supplier settles the oldest invoice and hits the treasury', () async {
+    await fixture(role: 'admin');
+    await Db.insert('suppliers', {'id': 'sup1', 'name': 'الخير', 'phone': '', 'created_at': ts(DateTime.now())});
+    await Db.insert('supplier_invoices', {
+      'id': 'inv1',
+      'supplier_id': 'sup1',
+      'invoice_date': '2026-01-01',
+      'total_amount': 500.0,
+      'paid_amount': 100.0,
+      'created_at': ts(DateTime.now()),
+    });
+    final step = await AgentTools.call('pay_supplier', {'supplier': 'الخير', 'amount': 200});
+    expect(step.result.ok, isTrue, reason: step.result.say);
+    final inv = await Db.one("SELECT * FROM supplier_invoices WHERE id='inv1'");
+    expect(num0(inv?['paid_amount']), 300);
+    final pays = await Db.q('SELECT * FROM supplier_payments');
+    expect(pays.length, 1);
+    expect(num0(pays.first['amount']), 200);
+    final admin = await Db.q("SELECT * FROM admin_expenses WHERE source_type='supplier_payment'");
+    expect(admin.length, 1);
+    expect(num0(admin.first['amount']), 200);
+  });
+
+  test('a new invoice, a new product and the audit row', () async {
+    await fixture(role: 'admin');
+    await Db.insert('suppliers', {'id': 'sup1', 'name': 'الخير', 'phone': '', 'created_at': ts(DateTime.now())});
+    final inv = await AgentTools.call('new_purchase_invoice', {'supplier': 'الخير', 'total': 800, 'paid': 300});
+    expect(inv.result.ok, isTrue, reason: inv.result.say);
+    final row = await Db.one('SELECT * FROM supplier_invoices');
+    expect(num0(row?['total_amount']), 800);
+    expect(num0(row?['paid_amount']), 300);
+
+    final prod = await AgentTools.call('add_product', {'name': 'شيشة فواكه', 'price': 90});
+    expect(prod.result.ok, isTrue, reason: prod.result.say);
+    final again = await AgentTools.call('add_product', {'name': 'شيشة فواكه', 'price': 95});
+    expect(again.result.ok, isFalse, reason: 'the same product must not be added twice');
+
+    final acts = await Db.q('SELECT * FROM assistant_actions ORDER BY id');
+    expect(acts.length >= 3, isTrue, reason: 'every tool call leaves an audit row');
+    expect('${acts.first['tool']}', isNotEmpty);
+  });
 }
