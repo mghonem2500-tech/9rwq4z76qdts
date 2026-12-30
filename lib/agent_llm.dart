@@ -5,7 +5,7 @@ import 'dart:io';
 import 'agent_memory.dart';
 import 'agent_tools.dart';
 import 'assistant_ai.dart'
-    show AgentFail, AiConfig, cafeWords, classifyFailure, failureMessage, googleError, firstKnownModel, modelCandidates;
+    show AgentFail, AiConfig, cafeWords, classifyFailure, failureMessage, googleError, keyLabelFor, modelCandidates;
 import 'core.dart';
 import 'home.dart' show Prefs;
 import 'main.dart' show can;
@@ -446,28 +446,41 @@ class AgentChat {
       // The saved id first, then the ids this build knows. No list call: a 404 from Google
       // is what moves to the next id, inside the same model.
       final saved = cfg.resolvedFor(fam);
+      // The key this model actually uses, then the other stored key: a section's own key
+      // can be stale while the shared one still works, and that must not read as a bad key.
+      final own = (cfg.sectionKeys[fam] ?? '').trim();
+      final shared = cfg.key.trim();
+      final keys = <String>[own.isNotEmpty ? own : shared];
+      if (shared.isNotEmpty && !keys.contains(shared)) keys.add(shared);
       var spoke = false;
       LlmTurn? turn;
       var usedId = '';
-      for (final id in modelCandidates(fam, saved)) {
-        usedId = id;
-        turn = await _loop(cfg, fam, id, (soFar) {
-          if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
-          spoke = true;
-          onText?.call(soFar);
-        });
-        // A busy model (503 / high demand) is worth one more try before giving up on it.
-        if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
-          await Future<void>.delayed(const Duration(milliseconds: 900));
+      for (final k in keys) {
+        for (final id in modelCandidates(fam, saved)) {
+          usedId = id;
           turn = await _loop(cfg, fam, id, (soFar) {
             if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
             spoke = true;
             onText?.call(soFar);
-          });
+          }, keyOverride: k);
+          // A busy model (503 / high demand) is worth one more try before giving up on it.
+          if (turn == null && !spoke && classifyFailure(lastError ?? '') == AgentFail.busy) {
+            await Future<void>.delayed(const Duration(milliseconds: 900));
+            turn = await _loop(cfg, fam, id, (soFar) {
+              if (!spoke) lastTtftMs = DateTime.now().difference(started).inMilliseconds;
+              spoke = true;
+              onText?.call(soFar);
+            }, keyOverride: k);
+          }
+          if (turn != null) break;
+          if (spoke) break; // half the sentence is on screen: no second id, no second model
+          if (classifyFailure(lastError ?? '') != AgentFail.notFound) break;
         }
         if (turn != null) break;
-        if (spoke) break; // half the sentence is on screen: no second id, no second model
-        if (classifyFailure(lastError ?? '') != AgentFail.notFound) break;
+        if (spoke) break;
+        // Only a refused key is worth the other stored key; anything else moves on to the
+        // other model instead of hammering Google with the same call.
+        if (classifyFailure(lastError ?? '') != AgentFail.auth) break;
       }
       if (turn != null) {
         if (usedId.isNotEmpty && usedId != saved.trim()) {
@@ -482,6 +495,10 @@ class AgentChat {
       }
       // The model failed. If it had already started writing, the sentence is half on
       // screen and a second model would talk over it: stop here and say why.
+      if (classifyFailure(lastError ?? '') == AgentFail.auth) {
+        // Say which key was refused: two sections can hold two different keys.
+        lastError = '${lastError ?? ''}\nالمفتاح: ${keyLabelFor(cfg, fam)}';
+      }
       await markFailed(cfg, fam, lastError ?? 'فشل الاتصال');
       firstError ??= lastError;
       if (spoke) break;
@@ -549,10 +566,10 @@ class AgentChat {
     return isToolResult ? contents.sublist(contents.length - keep + 1) : tail;
   }
 
-  Future<LlmTurn?> _loop(AiConfig cfg, String family, String id, void Function(String)? onText) async {
+  Future<LlmTurn?> _loop(AiConfig cfg, String family, String id, void Function(String)? onText, {String? keyOverride}) async {
     var round = 0;
     var said = '';
-    final key = cfg.keyFor(family);
+    final key = (keyOverride ?? cfg.keyFor(family));
     while (round < maxRounds) {
       round++;
       final r = await _send(key, id, onText);

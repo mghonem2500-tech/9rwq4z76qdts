@@ -453,6 +453,11 @@ String? pickGemma(List<String> ids) {
 /// Set in tests so one round trip can be faked. Null in the app: a real request goes out.
 typedef AiSend = Future<(int, String)> Function(String id, String key, String body);
 
+/// The key travels in the x-goog-api-key header and nowhere else. No URL in this app ever
+/// carries a key, so a key can never end up in a log, a proxy or a crash report. A test
+/// asserts that nothing in lib/ builds a key query parameter.
+Uri _genUri(String id) => Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent');
+
 class AiProbe {
   static AiSend? send;
 }
@@ -460,7 +465,7 @@ class AiProbe {
 Future<(int, String)> _realGenerate(String id, String key, String body) async {
   final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
-    final r = await c.postUrl(Uri.parse('https://generativelanguage.googleapis.com/v1beta/models/$id:generateContent'));
+    final r = await c.postUrl(_genUri(id));
     r.headers
       ..set('x-goog-api-key', key.trim())
       ..set('content-type', 'application/json');
@@ -473,13 +478,25 @@ Future<(int, String)> _realGenerate(String id, String key, String body) async {
   }
 }
 
+/// Which key a model is actually using, said in a way a person can check on his phone.
+String keyLabelFor(AiConfig cfg, String fam) {
+  final own = (cfg.sectionKeys[fam] ?? '').trim();
+  if (own.isNotEmpty) return 'مفتاح القسم (${AiConfig.maskKey(own)})';
+  return 'المفتاح المشترك (${AiConfig.maskKey(cfg.key)})';
+}
+
 /// The test he presses is a real, tiny generateContent on an id the app already knows.
-/// It never lists models: the list call is what told a phone with working WiFi that it
-/// had no network. A 404 from Google moves to the next id in the built-in table; a socket
-/// failure is the only thing reported as no network, and 401/403 as a rejected key.
-/// Returns (ok, message, modelId).
-Future<(bool, String, String)> testAiConnection(String key, String family, {String? model}) async {
-  if (key.trim().isEmpty) return (false, 'حط مفتاح الـ API الأول', '');
+/// It never lists models, and the key goes in the header only. Two things can be wrong
+/// about a key and they are now told apart: the section's own key can be refused while the
+/// shared key works, so a refusal on one key is retried once with the other stored key.
+/// A 404 from Google moves to the next id in the built-in table; only a socket failure is
+/// reported as no network. Returns (ok, message, modelId).
+Future<(bool, String, String)> testAiConnection(String key, String family, {String? model, String altKey = ''}) async {
+  final first = key.trim();
+  if (first.isEmpty) return (false, 'حط مفتاح الـ API الأول', '');
+  final keys = <String>[first];
+  final alt = altKey.trim();
+  if (alt.isNotEmpty && alt != first) keys.add(alt);
   final body = jsonEncode({
     'contents': [
       {
@@ -491,41 +508,62 @@ Future<(bool, String, String)> testAiConnection(String key, String family, {Stri
     ]
   });
   final gone = <String>[];
-  for (final id in modelCandidates(family, model ?? '')) {
-    for (var attempt = 1; attempt <= 2; attempt++) {
-      int code;
-      String text;
-      try {
-        final send = AiProbe.send ?? _realGenerate;
-        final r = await send(id, key, body);
-        code = r.$1;
-        text = r.$2;
-      } on SocketException catch (e) {
-        return (false, 'مفيش نت أو جوجل مش متاحة دلوقتي.\n$e', '');
-      } catch (e) {
-        if (attempt == 1) {
-          await Future<void>.delayed(const Duration(milliseconds: 800));
-          continue;
+  String? refused;
+  String? refusedWhy;
+  for (final k in keys) {
+    for (final id in modelCandidates(family, model ?? '')) {
+      for (var attempt = 1; attempt <= 2; attempt++) {
+        int code;
+        String text;
+        try {
+          final send = AiProbe.send ?? _realGenerate;
+          final r = await send(id, k, body);
+          code = r.$1;
+          text = r.$2;
+        } on SocketException catch (e) {
+          return (false, 'مفيش نت أو جوجل مش متاحة دلوقتي.\n$e', '');
+        } catch (e) {
+          if (attempt == 1) {
+            await Future<void>.delayed(const Duration(milliseconds: 800));
+            continue;
+          }
+          return (false, 'مش قادر أوصل: $e', '');
         }
-        return (false, 'مش قادر أوصل: $e', '');
+        if (code >= 300) {
+          final why = googleError(text, code);
+          final kind = classifyFailure(why);
+          if (kind == AgentFail.notFound) {
+            gone.add(id); // this id is gone: try the next id we know
+            break;
+          }
+          if (kind == AgentFail.auth) {
+            // this key is refused: the other stored key for this model may be fine
+            refused = AiConfig.maskKey(k);
+            refusedWhy = why;
+            break;
+          }
+          if (attempt == 1 && kind == AgentFail.busy) {
+            await Future<void>.delayed(const Duration(milliseconds: 1200));
+            continue;
+          }
+          return (false, '${failureMessage(why)}\nالمفتاح: ${AiConfig.maskKey(k)}\nجوجل: $why', '');
+        }
+        if (k != first) {
+          return (
+            true,
+            'تمام! اتوصلنا بـ $id بمفتاح تاني (${AiConfig.maskKey(k)}). المفتاح اللي في القسم مرفوض من جوجل.',
+            id
+          );
+        }
+        return (true, 'تمام! اتوصلنا بـ $id (${AiConfig.maskKey(k)})', id);
       }
-      if (code >= 300) {
-        final why = googleError(text, code);
-        final kind = classifyFailure(why);
-        if (kind == AgentFail.notFound) {
-          gone.add(id); // this id is gone on this key: try the next one we know
-          break;
-        }
-        if (attempt == 1 && kind == AgentFail.busy) {
-          await Future<void>.delayed(const Duration(milliseconds: 1200));
-          continue;
-        }
-        return (false, '${failureMessage(why)}\nجوجل: $why', '');
-      }
-      return (true, 'تمام! اتوصلنا بـ $id', id);
     }
   }
-  return (false, 'جوجل مش لاقي أي موديل من اللي التطبيق يعرفه على المفتاح ده (${gone.join('، ')}).', '');
+  if (refused != null) {
+    final why = refusedWhy ?? 'HTTP 400 API key not valid';
+    return (false, '${failureMessage(why)}\nالمفتاح: $refused\nجوجل: $why', '');
+  }
+  return (false, 'جوجل مش لاقي أي موديل من اللي التطبيق يعرفه (${gone.join('، ')}).', '');
 }
 
 // ---------------- learned memory: AI teaches, the app remembers ----------------
@@ -1002,9 +1040,31 @@ class _AssistantSettingsState extends State<AssistantSettings> {
             ),
           ),
         ]),
+        if ((cfg.sectionKeys[fam] ?? '').trim().isNotEmpty && cfg.key.trim().isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: OutlinedButton.icon(
+              onPressed: secTesting[fam] == true ? null : () => useSharedKey(fam),
+              icon: const Icon(Icons.key_outlined, size: 16),
+              label: const FittedBox(fit: BoxFit.scaleDown, child: Text('استخدم المفتاح المشترك')),
+            ),
+          ),
         if ((secMsg[fam] ?? '').isNotEmpty) msgBox(secOk[fam] == true, secMsg[fam]!),
       ]),
     );
+  }
+
+  /// Drops this model's own key so it falls back to the shared one. The other section keeps
+  /// its own key: this only clears the field for this model.
+  Future<void> useSharedKey(String fam) async {
+    final fresh = await AiConfig.load();
+    await fresh.saveSection(fam, key: '');
+    ctrlFor(fam).clear();
+    if (!mounted) return;
+    setState(() {
+      secOk[fam] = false;
+      secMsg[fam] = 'شال مفتاح القسم ده. بقى بيستخدم المفتاح المشترك (${AiConfig.maskKey(fresh.key)}). اضغط «فحص الاتصال» عشان نتأكد.';
+    });
   }
 
   /// Saves this model's own key. Never reads or writes the other model's key, and never
@@ -1046,7 +1106,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       secTesting[fam] = true;
       secMsg[fam] = '';
     });
-    final (ok, msg, testedId) = await testAiConnection(effective, fam, model: fresh.resolvedFor(fam));
+    final ownKey = (fresh.sectionKeys[fam] ?? '').trim();
+    final altKey = ownKey.isNotEmpty ? fresh.key.trim() : '';
+    final (ok, msg, testedId) = await testAiConnection(effective, fam, model: fresh.resolvedFor(fam), altKey: altKey);
     final String? id = ok ? testedId : null;
     final at = stamp(DateTime.now());
     await cfg.saveSection(fam,
@@ -1065,7 +1127,8 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       secMsg[fam] = note +
           (ok
               ? 'تمام! ${sectionTitle(fam)} شغال.\nالموديل: ${id ?? cfg.resolvedFor(fam)}\nآخر فحص: $at'
-              : '${failureMessage(msg)}\nجوجل: $msg');
+              : '${failureMessage(msg)}\nجوجل: $msg') +
+          (ok || altKey.isEmpty ? '' : '\n\nالقسم ده فيه مفتاح خاص بيه ومرفوض. جرّب «استخدم المفتاح المشترك» تحت.');
     });
     toast(context, ok ? '${sectionTitle(fam)}: الاتصال نجح' : '${sectionTitle(fam)}: الاتصال فشل', ok: ok);
   }

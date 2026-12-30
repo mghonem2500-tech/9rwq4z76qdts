@@ -285,6 +285,83 @@ void main() {
     expect(msg2.contains('مفيش نت'), isTrue);
   });
 
+  test('a refused section key is retried with the shared key', () async {
+    AiProbe.send = (id, key, body) async {
+      if (key == 'AQ.bad') {
+        return (400, '{"error":{"message":"API key not valid. Please pass a valid API key.","code":400}}');
+      }
+      return (200, '{"candidates":[{"content":{"parts":[{"text":"تمام"}]}}]}');
+    };
+    final (ok, msg, id) = await testAiConnection('AQ.bad', 'gemini_flash', altKey: 'AQ.good');
+    AiProbe.send = null;
+    expect(ok, isTrue, reason: 'the shared key works, so the model is not broken');
+    expect(id, knownFlashModels.first);
+    expect(msg.contains('بمفتاح تاني'), isTrue, reason: 'it must say the section key was the refused one');
+  });
+
+  test('a refused key on the selected model fails over to the other model', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_key_flash', '');
+    await Db.setKv('ai_model_flash', knownFlashModels.first);
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      if (id.contains('gemma')) return AgentRound(text: 'أهلاً');
+      chat.lastError = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+      return AgentRound.fail();
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull, reason: 'a refused key on Flash must not stop the request');
+    expect(turn!.answeredBy, 'Gemma 4');
+    final cfg = await AiConfig.load();
+    expect('${cfg.statusFor('gemini_flash')['reason']}', 'auth');
+  });
+
+  test('the chat tries the other stored key before giving up on a model', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemini_flash');
+    await Db.setKv('ai_key', 'good-key');
+    await Db.setKv('ai_key_flash', 'bad-key');
+    await Db.setKv('ai_model_flash', knownFlashModels.first);
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    final keys = <String>[];
+    late AgentChat chat;
+    chat = AgentChat(streamer: (key, id, onText) async {
+      keys.add(key);
+      if (key == 'bad-key') {
+        chat.lastError = 'API key not valid. Please pass a valid API key. (HTTP 400)';
+        return AgentRound.fail();
+      }
+      return AgentRound(text: 'ماشي');
+    });
+    final turn = await chat.ask('كاش الدرج كام');
+    expect(turn, isNotNull, reason: 'the shared key still works');
+    expect(keys.first, 'bad-key', reason: 'the section key is tried first');
+    expect(keys.contains('good-key'), isTrue, reason: 'then the shared key, before the other model');
+    expect(turn!.answeredBy, null, reason: 'the same model answered, so no failover happened');
+  });
+
+  test('no code path puts an API key in a URL', () {
+    final hits = <String>[];
+    for (final f in Directory('lib').listSync(recursive: true)) {
+      if (f is! File || !f.path.endsWith('.dart')) continue;
+      final lines = f.readAsLinesSync();
+      for (var i = 0; i < lines.length; i++) {
+        final code = lines[i].split('//').first;
+        if (RegExp(r'[?&]key=').hasMatch(code) || RegExp(r'api[_-]?key=').hasMatch(code)) {
+          hits.add('${f.path}:${i + 1}');
+        }
+      }
+    }
+    expect(hits, isEmpty, reason: 'the key travels in x-goog-api-key only:\n${hits.join('\n')}');
+  });
+
   test('a refused key says the key is refused, never no network', () async {
     AiProbe.send = (id, key, body) async =>
         (403, '{"error":{"message":"API key not valid. Please pass a valid API key.","code":403}}');
