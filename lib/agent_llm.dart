@@ -2,8 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'agent_memory.dart';
 import 'agent_tools.dart';
-import 'assistant_ai.dart' show AgentFail, AiConfig, classifyFailure, failureMessage, googleError, resolveModel;
+import 'assistant_ai.dart' show AgentFail, AiConfig, cafeWords, classifyFailure, failureMessage, googleError, resolveModel;
 import 'core.dart';
 import 'home.dart' show Prefs;
 import 'main.dart' show can;
@@ -46,8 +47,63 @@ class AgentRound {
 /// without a network.
 typedef AgentStreamer = Future<AgentRound> Function(String key, String modelId, void Function(String soFar)? onText);
 
+
+/// What kind of message this is, decided before any tool is offered.
+enum AgentIntent { action, ambiguous, chat }
+
+const _ambiguousWords = {
+  'جاهز', 'تمام', 'اوك', 'اوكي', 'أوكي', 'ماشي', 'حاضر', 'نعم', 'ايوه', 'أيوه', 'يلا', 'خلاص', 'بس', 'طب',
+};
+
+String _normA(String s) {
+  var t = s.toLowerCase();
+  t = t.replaceAll(RegExp(r'[\u064B-\u0652\u0640]'), '');
+  t = t.replaceAll('أ', 'ا').replaceAll('إ', 'ا').replaceAll('آ', 'ا').replaceAll('ة', 'ه').replaceAll('ى', 'ي');
+  const ar = '٠١٢٣٤٥٦٧٨٩';
+  for (var i = 0; i < 10; i++) {
+    t = t.replaceAll(ar[i], '$i');
+  }
+  return t.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
+/// A cafe action is something about a table, an order, a bill, a shift, stock, money or a
+/// report. Everything else is talk: it gets an answer, never an action.
+AgentIntent classifyIntent(String raw) {
+  final t = _normA(raw);
+  if (t.isEmpty) return AgentIntent.ambiguous;
+  final words = t.split(' ').where((w) => w.isNotEmpty).toList();
+  if (words.length <= 1 && _ambiguousWords.contains(words.isEmpty ? '' : words.first)) {
+    return AgentIntent.ambiguous;
+  }
+  for (final w in cafeWords) {
+    if (t.contains(_normA(w))) return AgentIntent.action;
+  }
+  final verb = RegExp(r'(ضيف|زود|شيل|امسح|الغي|احذف|اقفل|افتح|حط|غير|عدل|ظبط|سجل|اصرف|ادفع|صرف|احسب|اعمل|ابعت|ارسل|علق|فك|ابدأ)');
+  if (verb.hasMatch(t)) return AgentIntent.action;
+  if (RegExp(r'\d').hasMatch(t)) return AgentIntent.action;
+  return AgentIntent.chat;
+}
+
+/// What the model is told about the message, so talk stays talk.
+String intentNote(AgentIntent i) {
+  switch (i) {
+    case AgentIntent.chat:
+      return 'الرسالة دي مش شغل كاشير: رد رد قصير طبيعي وودود بالمصري، ومتنفذش أي عملية ومتستدعيش أي أداة.';
+    case AgentIntent.ambiguous:
+      return 'دي كلمة واحدة مش واضحة: اسأله سؤال واحد قصير توضح هو عايز إيه بالظبط، ومتنفذش أي حاجة.';
+    case AgentIntent.action:
+      return '';
+  }
+}
+
 /// What the model sees about the app and about the person using it.
-String agentSystemPrompt(String userName, List<String> perms) => '''
+String agentSystemPrompt(String userName, List<String> perms, {String glossary = ''}) {
+  final g = glossary.trim();
+  final extra = g.isEmpty
+      ? ''
+      : '\nحاجات اتعلمتها من كلامه قبل كده (خلفية تساعده، مش قاعدة تمنع أي رد):\n$g\n'
+          'لو كلامه الجديد يخالف أي حاجة منها، كلامه الجديد هو الصح وحدّث اللي اتعلمته.\n';
+  return '''
 أنت «القهوجي»، مساعد الكاشير جوه تطبيق كافيه فلوتر. بتكلم صاحب الكاشير بالمصري العامي،
 جمل قصيرة، من غير شرح ولا مقدمات ولا إيموجي.
 شغلك: الطاولات والطلبات والمنيو والمخزون والوردية والمصاريف والرواتب والتقارير بس.
@@ -63,7 +119,9 @@ String agentSystemPrompt(String userName, List<String> perms) => '''
 مستخدم التطبيق: $userName.
 صلاحياته: ${perms.isEmpty ? 'مفيش' : perms.join('، ')}.
 النهاردة: ${bizDate()}.
-''';
+$extra''';
+}
+
 
 /// The tools as Gemini function declarations.
 List<Map<String, dynamic>> toolDeclarations() => [
@@ -246,6 +304,9 @@ class AgentChat {
   int lastTotalMs = 0;
   String lastModel = '';
   int lastToolCount = 0;
+  String glossary = '';
+  AgentIntent intent = AgentIntent.action;
+  bool toolsEnabled = true;
 
   /// At most 20 model calls a minute: a stuck loop or a child tapping send cannot burn
   /// the key's free tier. Past that the app answers with its own local rules.
@@ -288,6 +349,14 @@ class AgentChat {
     }
     capped = false;
     lastError = null;
+    try {
+      glossary = await AgentMemory.glossary();
+    } catch (_) {
+      glossary = '';
+    }
+    // Classified before anything is offered: talk never gets a tool schema.
+    intent = classifyIntent(text);
+    toolsEnabled = intent == AgentIntent.action;
     contents.add({
       'role': 'user',
       'parts': [
@@ -494,7 +563,7 @@ class AgentChat {
         return null;
       }
       if (r.text.isNotEmpty) said = r.text;
-      if (r.calls.isEmpty) return LlmTurn(said.trim(), List.of(steps));
+      if (r.calls.isEmpty || !toolsEnabled) return LlmTurn(said.trim(), List.of(steps));
       // A tool that changes data waits for the user, always.
       AgentTool? confirmable;
       Map<String, dynamic>? confirmArgs;
@@ -569,17 +638,18 @@ class AgentChat {
       req.headers
         ..set('x-goog-api-key', key.trim())
         ..set('content-type', 'application/json');
-      final tools = toolsForSentence(_lastUserText());
+      final tools = toolsEnabled ? toolsForSentence(_lastUserText()) : <Map<String, dynamic>>[];
       lastToolCount = tools.length;
       req.add(utf8.encode(jsonEncode({
         'systemInstruction': {
           'parts': [
-            {'text': agentSystemPrompt(Session.name, _perms())}
+            {'text': '${agentSystemPrompt(Session.name, _perms(), glossary: glossary)}\n${intentNote(intent)}'}
           ]
         },
-        'tools': [
-          {'functionDeclarations': tools}
-        ],
+        if (tools.isNotEmpty)
+          'tools': [
+            {'functionDeclarations': tools}
+          ],
         'contents': recentContents(),
         'generationConfig': {'temperature': 0.2, 'maxOutputTokens': 300},
       })));

@@ -1,6 +1,7 @@
 import 'dart:ffi' show DynamicLibrary;
 import 'dart:io';
 import 'package:cafe_cashier/agent_llm.dart';
+import 'package:cafe_cashier/agent_memory.dart';
 import 'package:cafe_cashier/agent_tools.dart';
 import 'package:cafe_cashier/assistant_ai.dart'
     show AiConfig, classifyFailure, failureMessage, googleError, pickFlash, pickGemma;
@@ -434,5 +435,63 @@ void main() {
     final sent = chat.recentContents();
     expect(sent.length, lessThanOrEqualTo(8));
     expect('${(sent.last['parts'] as List).first['text']}', 'turn 19', reason: 'the newest turn is always kept');
+  });
+
+  test('talk stays talk: no tools offered, nothing written', () async {
+    await Db.setKv('ai_status_flash', '');
+    await Db.setKv('ai_status_gemma', '');
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemma4');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    await Db.d.rawDelete('DELETE FROM orders');
+    expect(classifyIntent('الجو عامل ايه النهاردة'), AgentIntent.chat);
+    expect(classifyIntent('جاهز'), AgentIntent.ambiguous);
+    expect(classifyIntent('ضيف ٢ قهوة على ٣'), AgentIntent.action);
+    final chat = AgentChat(streamer: (key, id, onText) async {
+      onText?.call('الحمد لله، تمام. تحب نعمل حاجة؟');
+      return AgentRound(text: 'الحمد لله، تمام. تحب نعمل حاجة؟');
+    });
+    final turn = await chat.ask('الجو عامل ايه النهاردة');
+    expect(turn, isNotNull);
+    expect(turn!.text, isNotEmpty);
+    expect(turn.proposal, null, reason: 'talk never proposes an action');
+    expect(chat.lastToolCount, 0, reason: 'the tool schema is not even sent for talk');
+    expect(chat.toolsEnabled, isFalse, reason: 'talk is classified before any tool is offered');
+    expect(await Db.q('SELECT * FROM orders'), isEmpty);
+  });
+
+  test('a stray word asks instead of acting', () async {
+    await putSetting('ai_enabled', '1');
+    await putSetting('ai_family', 'gemma4');
+    await Db.setKv('ai_key', 'test-key');
+    await Db.setKv('ai_model_gemma', 'gemma-4-26b-a4b-it');
+    final chat = AgentChat(streamer: (key, id, onText) async => AgentRound(text: 'جاهز لإيه يا معلمي؟'));
+    final turn = await chat.ask('جاهز');
+    expect(turn, isNotNull);
+    expect(turn!.proposal, null);
+    expect(chat.lastToolCount, 0);
+    expect(chat.toolsEnabled, isFalse);
+    expect(turn.text.contains('؟'), isTrue, reason: 'a stray word gets a question, not an action');
+  });
+
+  test('learning never touches the reply and keeps the newest statement', () async {
+    await AgentMemory.clear();
+    AgentMemory.extractor = (_) async => throw StateError('the learner is down');
+    // a failing learner must not throw and must not change anything
+    await AgentMemory.learnFrom('قهوة يعني قهوجي', 'تمام');
+    final facts = await AgentMemory.all();
+    expect(facts.any((f) => '${f['text']}'.contains('قهوجي')), isTrue, reason: 'the free pass still learned it');
+    // a later statement about the same subject replaces the older one
+    await AgentMemory.record('term', 'قهوة', 'قهوة = قهوة سادة');
+    final after = await AgentMemory.all();
+    final terms = after.where((f) => f['kind'] == 'term' && f['subject'] == 'قهوة').toList();
+    expect(terms.length, 1, reason: 'one row per subject, never a pile of contradictions');
+    expect('${terms.first['text']}', 'قهوة = قهوة سادة');
+    // and it reaches the prompt as context
+    final g = await AgentMemory.glossary();
+    expect(agentSystemPrompt('محمد', const ['view_pos'], glossary: g).contains('قهوة سادة'), isTrue);
+    AgentMemory.extractor = null;
+    await AgentMemory.clear();
   });
 }

@@ -8,6 +8,7 @@ import 'assistant_ai.dart';
 import 'agent_tools.dart';
 import 'agent_inspector.dart';
 import 'agent_llm.dart';
+import 'agent_memory.dart';
 import 'voice_note.dart';
 import 'main.dart';
 import 'tables.dart';
@@ -1080,6 +1081,24 @@ class _AssistantSheetState extends State<AssistantSheet> {
     return true;
   }
 
+  /// Learning runs after the reply, on its own. It is never awaited, it has its own short
+  /// timeout, and any failure is silent: nothing he types ever waits for it.
+  void learnInBackground(String said, String reply) {
+    Future(() async {
+      try {
+        final cfg = await AiConfig.load();
+        if (cfg.ready) {
+          final id = cfg.resolvedFor(cfg.family);
+          if (id.isNotEmpty) {
+            AgentMemory.extractor =
+                (prompt) => AgentMemory.modelExtractor(cfg.keyFor(cfg.family), id, prompt);
+          }
+        }
+        await AgentMemory.learnFrom(said, reply).timeout(const Duration(seconds: 8));
+      } catch (_) {}
+    });
+  }
+
   /// Puts a model turn in the chat: the sentence, the tools it ran, and the card that
   /// asks for a yes before anything changes.
   void _showTurn(String t, LlmTurn turn, {bool streamed = false, int idx = -1}) {
@@ -1109,6 +1128,7 @@ class _AssistantSheetState extends State<AssistantSheet> {
     } else if (rec.steps.isNotEmpty) {
       add(_Msg('شفت ${rec.steps.length} أداة', false, [('التفاصيل', () => AgentInspectorSheet.show(context, rec))]));
     }
+    if (text.isNotEmpty) learnInBackground(t, text);
   }
 
   Future<void> _confirmTool() async {

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'agent_memory.dart';
 import 'core.dart';
 import 'extras.dart';
 import 'home.dart';
@@ -759,6 +760,7 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   AiConfig cfg = AiConfig();
   final key = TextEditingController();
   List<Map<String, Object?>> aliases = [];
+  List<Map<String, Object?>> facts = [];
   List<String> voices = [];
   String voice = 'tts';
   bool loaded = false, hide = true, testing = false, testOk = false, saving = false;
@@ -791,6 +793,11 @@ class _AssistantSettingsState extends State<AssistantSettings> {
       secMsg[f] = '${st['msg'] ?? ''}';
     }
     aliases = await loadAliases();
+    try {
+      facts = await AgentMemory.all();
+    } catch (_) {
+      facts = [];
+    }
     final st = await learningStats();
     learned = st['phrases'] ?? 0;
     learnPct = st['pct'] ?? 0;
@@ -1224,8 +1231,52 @@ class _AssistantSettingsState extends State<AssistantSettings> {
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
       const SizedBox(height: 8),
       const SizedBox(height: 4),
-      const Text('القهوجي بقى ذكاء اصطناعي بس: مفيش قواعد محلية ولا تعلّم على الجهاز، فكل جملة بتروح للموديل.',
+      const Text('القهوجي بقى ذكاء اصطناعي بس: مفيش قواعد محلية بتحكم الرد، فكل جملة بتروح للموديل.',
           style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.4)),
+      const Divider(height: 30),
+      Row(children: [
+        const Icon(Icons.menu_book_outlined, size: 17, color: gold),
+        const SizedBox(width: 6),
+        const Expanded(
+            child: Text('اللي القهوجي اتعلمه من كلامك', style: TextStyle(color: gold, fontWeight: FontWeight.bold, fontSize: 15))),
+        if (facts.isNotEmpty)
+          TextButton(
+            onPressed: () async {
+              await AgentMemory.clear();
+              final f = await AgentMemory.all();
+              if (mounted) setState(() => facts = f);
+            },
+            child: const Text('مسح الكل'),
+          ),
+      ]),
+      const Text('دي خلفية بيساعد بيها نفسه في الردود، مش قواعد بتمنع رد. أي حاجة تقولها بعد كده تغلبها.',
+          style: TextStyle(color: Colors.white54, fontSize: 11, height: 1.4)),
+      if (facts.isEmpty)
+        const Padding(padding: EdgeInsets.all(10), child: Text('لسه مفيش حاجة.', style: TextStyle(color: Colors.white60))),
+      for (final f in facts)
+        ListTile(
+          dense: true,
+          leading: Icon(
+              '${f['kind']}' == 'term'
+                  ? Icons.translate
+                  : '${f['kind']}' == 'name'
+                      ? Icons.person_outline
+                      : '${f['kind']}' == 'correction'
+                          ? Icons.edit_note
+                          : Icons.info_outline,
+              size: 18,
+              color: gold),
+          title: Text('${f['text']}', style: const TextStyle(fontSize: 12.5)),
+          subtitle: Text('${f['source'] ?? ''} · ${'${f['updated_at'] ?? ''}'.split('T').first}',
+              style: const TextStyle(fontSize: 10.5)),
+          trailing: IconButton(
+              icon: const Icon(Icons.delete_outline, size: 18),
+              onPressed: () async {
+                await AgentMemory.forget(int0(f['id']));
+                final list = await AgentMemory.all();
+                if (mounted) setState(() => facts = list);
+              }),
+        ),
     ]);
   }
 }
