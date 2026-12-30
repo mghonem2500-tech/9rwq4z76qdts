@@ -318,7 +318,48 @@ void main() {
     expect(turn, isNotNull, reason: 'a refused key on Flash must not stop the request');
     expect(turn!.answeredBy, 'Gemma 4');
     final cfg = await AiConfig.load();
-    expect('${cfg.statusFor('gemini_flash')['reason']}', 'auth');
+    expect('${cfg.statusFor('gemini_flash')['reason']}', 'notFound',
+        reason: 'a 400 API_KEY_INVALID is a model refusal, so it walks and falls over');
+  });
+
+  test('a 400 API_KEY_INVALID on the first id walks to the next id', () async {
+    final asked = <String>[];
+    AiProbe.send = (id, key, body) async {
+      asked.add(id);
+      if (id == knownFlashModels.first) {
+        return (400, '{"error":{"message":"API key not valid. Please pass a valid API key.","code":400}}');
+      }
+      return (200, '{"candidates":[{"content":{"parts":[{"text":"تمام"}]}}]}');
+    };
+    final (ok, msg, id) = await testAiConnection('AQ.same', 'gemini_flash');
+    AiProbe.send = null;
+    expect(ok, isTrue, reason: 'the next id answered, so the model is not broken');
+    expect(id, knownFlashModels[1]);
+    expect(asked.length, 2);
+    expect(msg.contains('المفتاح مرفوض'), isFalse, reason: 'never blame the key for a model refusal');
+  });
+
+  test('a manual model id from the field is tried first', () async {
+    final asked = <String>[];
+    AiProbe.send = (id, key, body) async {
+      asked.add(id);
+      return (200, '{"candidates":[{"content":{"parts":[{"text":"تمام"}]}}]}');
+    };
+    final (ok, msg, id) = await testAiConnection('AQ.same', 'gemini_flash', model: 'gemini-9.9-flash');
+    AiProbe.send = null;
+    expect(ok, isTrue);
+    expect(id, 'gemini-9.9-flash');
+    expect(asked.first, 'gemini-9.9-flash', reason: 'what he pasted wins over the table');
+  });
+
+  test('a genuine 401 still says the key is refused', () async {
+    AiProbe.send = (id, key, body) async =>
+        (401, '{"error":{"message":"Request had invalid authentication credentials.","code":401}}');
+    final (ok, msg, _) = await testAiConnection('AQ.bad', 'gemini_flash', altKey: 'AQ.other');
+    AiProbe.send = null;
+    expect(ok, isFalse);
+    expect(classifyFailure(msg), AgentFail.auth);
+    expect(msg.contains('المفتاح مرفوض'), isTrue);
   });
 
   test('the chat tries the other stored key before giving up on a model', () async {

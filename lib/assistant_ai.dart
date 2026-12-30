@@ -171,7 +171,7 @@ const knownFlashModels = <String>[
   'gemini-3.6-flash',
   'gemini-flash-latest',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
+  'gemini-3.1-flash-lite',
 ];
 const knownGemmaModels = <String>[
   'gemma-4-26b-a4b-it',
@@ -334,7 +334,13 @@ AgentFail classifyFailure(String why) {
   if (status == 429 || w.contains('resource_exhausted') || w.contains('resource exhausted') || w.contains('quota') || w.contains('rate limit')) {
     return AgentFail.quota;
   }
-  if (status == 401 || status == 403 || w.contains('api key not valid') || w.contains('permission_denied') || w.contains('unauthenticated') || w.contains('api_key_invalid')) {
+  // Google answers 400 API_KEY_INVALID for a model id that this key cannot use, so a 400
+  // is a model refusal that is worth walking to the next id. Only 401/403 mean the key
+  // itself was refused.
+  if (status == 400 && (w.contains('api key not valid') || w.contains('api_key_invalid'))) {
+    return AgentFail.notFound;
+  }
+  if (status == 401 || status == 403 || w.contains('permission_denied') || w.contains('unauthenticated')) {
     return AgentFail.auth;
   }
   if (status == 404 || w.contains('not found') || w.contains('not supported')) return AgentFail.notFound;
@@ -357,7 +363,7 @@ String failureMessage(String why) {
     case AgentFail.auth:
       return 'المفتاح مرفوض من جوجل. افتح إعدادات القهوجي واتأكد منه.';
     case AgentFail.notFound:
-      return 'الموديل ده مش متاح على المفتاح ده. التطبيق هيجرب موديل تاني.';
+      return 'الموديل ده مش متاح على المفتاح ده. التطبيق بيجرب موديل تاني.';
     case AgentFail.network:
       return 'مفيش نت أو جوجل مش متاحة دلوقتي.';
     case AgentFail.other:
@@ -563,7 +569,12 @@ Future<(bool, String, String)> testAiConnection(String key, String family, {Stri
     final why = refusedWhy ?? 'HTTP 400 API key not valid';
     return (false, '${failureMessage(why)}\nالمفتاح: $refused\nجوجل: $why', '');
   }
-  return (false, 'جوجل مش لاقي أي موديل من اللي التطبيق يعرفه (${gone.join('، ')}).', '');
+  return (
+    false,
+    'الموديل مش متاح على المفتاح ده: كل الموديلات اللي التطبيق يعرفها اترفضت (${gone.join('، ')}).\n'
+        'حط الـ id اللي شايفه في AI Studio في خانة «الموديل» واضغط فحص تاني. المفتاح نفسه مش مرفوض.',
+    ''
+  );
 }
 
 // ---------------- learned memory: AI teaches, the app remembers ----------------
@@ -820,6 +831,11 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   final Map<String, String> secMsg = {};
 
   TextEditingController ctrlFor(String f) => f == 'gemma4' ? gemmaKey : flashKey;
+
+  /// The exact model id he pastes from AI Studio. Saved with the section and tried first,
+  /// so a model Google renamed is one paste away instead of a new build.
+  final Map<String, TextEditingController> modelCtrl = {};
+  TextEditingController modelFor(String f) => modelCtrl.putIfAbsent(f, () => TextEditingController());
   int learned = 0, learnPct = 0;
 
   @override
@@ -834,6 +850,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
     savedKey = cfg.key.trim();
     gemmaKey.text = cfg.sectionKeys['gemma4'] ?? '';
     flashKey.text = cfg.sectionKeys['gemini_flash'] ?? '';
+    for (final f in AiConfig.families) {
+      modelFor(f).text = cfg.sectionModels[f] ?? '';
+    }
     for (final f in AiConfig.families) {
       final st = cfg.statusFor(f);
       secOk[f] = st['ok'] == true;
@@ -1021,6 +1040,18 @@ class _AssistantSettingsState extends State<AssistantSettings> {
           ),
         ),
         const SizedBox(height: 8),
+        TextField(
+          controller: modelFor(fam),
+          textDirection: TextDirection.ltr,
+          decoration: InputDecoration(
+            labelText: 'الموديل (اختياري)',
+            hintText: cfg.resolvedFor(fam),
+            helperText: 'الصق الـ id من AI Studio لو عايز موديل معين. فاضي = التطبيق يجرب اللي يعرفه.',
+            helperMaxLines: 2,
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 8),
         Row(children: [
           Expanded(
             child: FilledButton.icon(
@@ -1071,8 +1102,9 @@ class _AssistantSettingsState extends State<AssistantSettings> {
   /// waits for a test.
   Future<void> saveSectionKey(String fam) async {
     final typed = ctrlFor(fam).text.trim();
+    final modelTyped = modelFor(fam).text.trim();
     setState(() => secMsg[fam] = '');
-    await cfg.saveSection(fam, key: typed);
+    await cfg.saveSection(fam, key: typed, model: modelTyped.isEmpty ? null : modelTyped);
     if (!mounted) return;
     final effective = cfg.keyFor(fam);
     setState(() {
