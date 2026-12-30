@@ -160,9 +160,11 @@ List<Map<String, dynamic>> toolsForSentence(String sentence) {
     'shift_summary',
   };
   final picked = <String>{...always};
+  var familyHit = false;
   void add(String family, List<String> words) {
     for (final w in words) {
       if (t.contains(w)) {
+        familyHit = true;
         for (final tool in AgentTools.all) {
           if (tool.name.startsWith(family)) picked.add(tool.name);
         }
@@ -213,7 +215,7 @@ List<Map<String, dynamic>> toolsForSentence(String sentence) {
   add('close_shift', ['اقفل ورديه', 'اقفل وردية', 'تقفيل']);
   final out = [for (final d in all) if (picked.contains(d['name'])) d];
   // Nothing recognised: send everything rather than hide a tool it may need.
-  return out.length >= 8 ? out : all;
+  return familyHit ? out : all;
 }
 
 Map<String, dynamic> _prop(String kind) {

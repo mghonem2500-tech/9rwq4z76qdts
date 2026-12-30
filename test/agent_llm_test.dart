@@ -210,7 +210,8 @@ void main() {
     expect(turn, isNotNull);
     expect(turn!.answeredBy, 'Gemma 4');
     final cfg = await AiConfig.load();
-    expect('${cfg.statusFor('gemini_flash')['reason']}', 'error');
+    expect('${cfg.statusFor('gemini_flash')['reason']}', 'notFound',
+        reason: 'a 404 is a missing model, not a generic error');
     expect(AgentChat.resting(cfg, 'gemini_flash'), isFalse,
         reason: 'a 404 is fixed by re-resolving, not by sitting out');
   });
@@ -420,6 +421,8 @@ void main() {
     expect(salary.any((t) => t['name'] == 'pay_salary'), isTrue);
     // nothing recognised: everything goes, so a tool is never lost
     expect(toolsForSentence('حاجة غريبة خالص').length, all.length);
+    // an action word with no known family also gets everything
+    expect(toolsForSentence('اعمل حاجة ب ٢٠٠').length, all.length);
   });
 
   test('only the recent turns go back to the model', () async {
